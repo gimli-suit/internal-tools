@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ProjectConfig describes a single GitHub Project V2 to sync.
@@ -14,6 +15,53 @@ type ProjectConfig struct {
 	ProjectNumber int    `json:"project_number"`
 	Name          string `json:"name,omitempty"` // optional, for logging
 }
+
+// BuildkiteConfig describes the pipeline that deploys consoled. It is optional:
+// when absent, consoled deployment detection is disabled entirely.
+type BuildkiteConfig struct {
+	Org      string `json:"org"`      // organization slug, e.g. "tailscale"
+	Pipeline string `json:"pipeline"` // pipeline slug, e.g. "deploy-consoled"
+
+	// Build filters identifying a deployment. All optional.
+	State    string            `json:"state,omitempty"`  // e.g. "passed"
+	Branch   string            `json:"branch,omitempty"` // e.g. "main"
+	MetaData map[string]string `json:"meta_data,omitempty"`
+
+	// RequireJob names a job that must have passed for the build to count as a
+	// deployment. Needed whenever the deploy step sits behind a manual block:
+	// such a build reports "passed" while the deploy job never runs.
+	RequireJob string `json:"require_job,omitempty"`
+	// ScanLimit is how many builds to scan for one whose RequireJob passed.
+	ScanLimit int `json:"scan_limit,omitempty"`
+
+	// SHASource selects where the deployed corp commit is read from:
+	// "commit" (default), "meta_data:<key>", or "env:<KEY>".
+	SHASource string `json:"sha_source,omitempty"`
+}
+
+// CommentsConfig controls the deployment comments posted to GitHub issues.
+// It is optional and disabled by default: comments notify every subscriber and
+// cannot be recalled, so they must be opted into explicitly.
+type CommentsConfig struct {
+	Enabled bool `json:"enabled"`
+
+	// MinClosedAt is required when Enabled. Issues closed before this date are
+	// never commented on, which is what stops the first run from commenting on
+	// every historical issue. Accepts "2006-01-02" or RFC 3339.
+	MinClosedAt string `json:"min_closed_at"`
+
+	// MaxPerRun caps comments posted in a single run. 0 means the default
+	// (defaultMaxCommentsPerRun); -1 means unlimited.
+	MaxPerRun int `json:"max_per_run,omitempty"`
+
+	// Control and Consoled are pointers so that omitting them means "on"
+	// rather than silently disabling both when comments are enabled.
+	Control  *bool `json:"control,omitempty"`
+	Consoled *bool `json:"consoled,omitempty"`
+}
+
+// defaultMaxCommentsPerRun bounds the blast radius of a misconfiguration.
+const defaultMaxCommentsPerRun = 10
 
 type Config struct {
 	GitHubAppID             int64
@@ -24,6 +72,17 @@ type Config struct {
 	GitHubOrg               string
 	GitHubRepo              string
 	Projects                []ProjectConfig
+
+	// Buildkite is nil when no "buildkite" section is configured.
+	Buildkite      *BuildkiteConfig
+	BuildkiteToken string
+
+	// Normalized comment settings, always populated.
+	CommentsEnabled    bool
+	CommentControl     bool
+	CommentConsoled    bool
+	CommentMinClosedAt time.Time
+	CommentMaxPerRun   int
 }
 
 type configFile struct {
@@ -33,6 +92,9 @@ type configFile struct {
 	GitHubRepo    string          `json:"github_repo"`
 	ProjectNumber int             `json:"project_number"` // backward compat: single project
 	Projects      []ProjectConfig `json:"projects"`       // preferred: multiple projects
+
+	Buildkite *BuildkiteConfig `json:"buildkite,omitempty"`
+	Comments  *CommentsConfig  `json:"comments,omitempty"`
 }
 
 // Load reads the GitHub App credentials from .env/environment and settings from config.json.
@@ -76,7 +138,7 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("config file must specify at least one project via \"projects\" or \"project_number\"")
 	}
 
-	return &Config{
+	cfg := &Config{
 		GitHubAppID:             appID,
 		GitHubAppInstallationID: installID,
 		GitHubAppPrivateKey:     privateKey,
@@ -85,7 +147,68 @@ func Load() (*Config, error) {
 		GitHubOrg:               cf.GitHubOrg,
 		GitHubRepo:              cf.GitHubRepo,
 		Projects:                projects,
-	}, nil
+		Buildkite:               cf.Buildkite,
+	}
+
+	if cf.Buildkite != nil {
+		cfg.BuildkiteToken = os.Getenv("BUILDKITE_API_TOKEN")
+		if cfg.BuildkiteToken == "" {
+			return nil, fmt.Errorf("missing required environment variable: BUILDKITE_API_TOKEN (required when config.json has a \"buildkite\" section)")
+		}
+	}
+
+	if err := applyCommentsConfig(cfg, cf); err != nil {
+		return nil, err
+	}
+
+	return cfg, nil
+}
+
+// applyCommentsConfig normalizes the optional "comments" section onto cfg.
+// Comments are off unless explicitly enabled.
+func applyCommentsConfig(cfg *Config, cf *configFile) error {
+	if cf.Comments == nil || !cf.Comments.Enabled {
+		return nil
+	}
+	c := cf.Comments
+
+	cfg.CommentsEnabled = true
+	cfg.CommentControl = c.Control == nil || *c.Control
+	cfg.CommentConsoled = c.Consoled == nil || *c.Consoled
+
+	if !cfg.CommentControl && !cfg.CommentConsoled {
+		return fmt.Errorf("config file: \"comments.enabled\" is true but both \"comments.control\" and \"comments.consoled\" are false")
+	}
+	if cfg.CommentConsoled && cf.Buildkite == nil {
+		return fmt.Errorf("config file: \"comments.consoled\" requires a \"buildkite\" section")
+	}
+
+	if c.MinClosedAt == "" {
+		return fmt.Errorf("config file: \"comments.min_closed_at\" is required when comments are enabled (it prevents commenting on every historical issue)")
+	}
+	cutoff, err := parseCutoff(c.MinClosedAt)
+	if err != nil {
+		return err
+	}
+	cfg.CommentMinClosedAt = cutoff
+
+	cfg.CommentMaxPerRun = c.MaxPerRun
+	if cfg.CommentMaxPerRun == 0 {
+		cfg.CommentMaxPerRun = defaultMaxCommentsPerRun
+	}
+
+	return nil
+}
+
+// parseCutoff accepts a plain date or a full RFC 3339 timestamp.
+func parseCutoff(s string) (time.Time, error) {
+	if t, err := time.Parse("2006-01-02", s); err == nil {
+		return t.UTC(), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.UTC(), nil
+	}
+	return time.Time{}, fmt.Errorf("config file: invalid \"comments.min_closed_at\" %q: want \"2006-01-02\" or RFC 3339", s)
 }
 
 // loadPrivateKey reads the GitHub App private key from GITHUB_APP_PRIVATE_KEY
@@ -133,6 +256,22 @@ func loadConfigFile(path string) (*configFile, error) {
 	}
 	if len(missing) > 0 {
 		return nil, fmt.Errorf("config file %s missing required fields: %s", path, strings.Join(missing, ", "))
+	}
+
+	if bk := cf.Buildkite; bk != nil {
+		var bkMissing []string
+		if bk.Org == "" {
+			bkMissing = append(bkMissing, "org")
+		}
+		if bk.Pipeline == "" {
+			bkMissing = append(bkMissing, "pipeline")
+		}
+		if len(bkMissing) > 0 {
+			return nil, fmt.Errorf("config file %s: \"buildkite\" section missing required fields: %s", path, strings.Join(bkMissing, ", "))
+		}
+		if bk.SHASource == "" {
+			bk.SHASource = "commit"
+		}
 	}
 
 	return &cf, nil

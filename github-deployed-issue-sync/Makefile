@@ -6,7 +6,7 @@ LOG_DIR = /var/log/github-deployed-issue-sync
 LOG_FILE = $(LOG_DIR)/github-deployed-issue-sync.log
 CRON_JOB = 0 * * * * cd $(CONF_DIR) && $(INSTALL_DIR)/$(BINARY) >> $(LOG_FILE) 2>&1
 
-.PHONY: build run dry-run check-auth install test clean install-cron uninstall-cron verify-cron
+.PHONY: build run dry-run check-auth check-buildkite install test clean install-cron uninstall-cron verify-cron
 
 clean:
 	rm -f $(BINARY)
@@ -25,6 +25,11 @@ dry-run: build
 
 check-auth: build
 	./$(BINARY) -check-auth
+
+BUILDKITE_BUILDS ?= 10
+
+check-buildkite: build
+	./$(BINARY) -check-buildkite -buildkite-builds $(BUILDKITE_BUILDS)
 
 test:
 	go test ./...

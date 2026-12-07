@@ -12,6 +12,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/github-deployed-issue-sync/internal/buildkite"
 	"github.com/github-deployed-issue-sync/internal/config"
 	"github.com/github-deployed-issue-sync/internal/ghauth"
 	"github.com/github-deployed-issue-sync/internal/github"
@@ -82,6 +83,18 @@ func checkInstallationAuth(ctx context.Context, httpClient *http.Client, token s
 		},
 	}
 
+	fmt.Printf("\n=== Deployment Comments ===\n")
+	if !cfg.CommentsEnabled {
+		fmt.Println("  disabled (set \"comments\": {\"enabled\": true, ...} in config.json)")
+	} else {
+		fmt.Printf("  enabled:       true\n")
+		fmt.Printf("  control:       %t\n", cfg.CommentControl)
+		fmt.Printf("  consoled:      %t\n", cfg.CommentConsoled)
+		fmt.Printf("  min_closed_at: %s\n", cfg.CommentMinClosedAt.Format(time.RFC3339))
+		fmt.Printf("  max_per_run:   %d\n", cfg.CommentMaxPerRun)
+		fmt.Println("  note: posting comments requires the App permission Issues: Read and write")
+	}
+
 	for _, q := range queries {
 		fmt.Printf("\n=== %s ===\n", q.name)
 		req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.github.com/graphql", io.NopCloser(strings.NewReader(q.query)))
@@ -104,9 +117,14 @@ func checkInstallationAuth(ctx context.Context, httpClient *http.Client, token s
 	}
 }
 
+// buildkiteAPIBaseURL is the Buildkite REST API root.
+const buildkiteAPIBaseURL = "https://api.buildkite.com/v2"
+
 func main() {
 	dryRun := flag.Bool("dry-run", false, "print issues that would be updated without making changes")
 	checkAuth := flag.Bool("check-auth", false, "authenticate and print installation token scopes, then exit")
+	checkBK := flag.Bool("check-buildkite", false, "print recent builds from the configured deploy pipeline, then exit")
+	bkBuilds := flag.Int("buildkite-builds", 5, "number of builds to print with -check-buildkite")
 	flag.Parse()
 
 	cfg, err := config.Load()
@@ -115,10 +133,27 @@ func main() {
 		os.Exit(1)
 	}
 
+	if cfg.Buildkite != nil {
+		if err := buildkite.ValidateSHASource(cfg.Buildkite.SHASource); err != nil {
+			slog.Error("configuration error", "error", err)
+			os.Exit(1)
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
+
+	// The Buildkite diagnostic runs before GitHub auth so it works without
+	// GitHub App credentials.
+	if *checkBK {
+		if err := checkBuildkite(ctx, httpClient, cfg, *bkBuilds); err != nil {
+			slog.Error("buildkite check failed", "error", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	ghToken, permissions, err := ghauth.GetInstallationToken(ctx, httpClient, "https://api.github.com", cfg.GitHubAppID, cfg.GitHubAppInstallationID, cfg.GitHubAppPrivateKey)
 	if err != nil {
@@ -155,10 +190,25 @@ func main() {
 		AncestorChecker:  ghClient,
 		StatusUpdater:    ghClient,
 		IterationUpdater: ghClient,
+		Commenter:        ghClient,
+		CommitChecker:    ghClient,
 		Org:              cfg.GitHubOrg,
 		Repo:             cfg.GitHubRepo,
 		DryRun:           *dryRun,
 		Logger:           slog.Default(),
+
+		ProdverURL:         cfg.ProdverURL,
+		CommentsEnabled:    cfg.CommentsEnabled,
+		CommentControl:     cfg.CommentControl,
+		CommentConsoled:    cfg.CommentConsoled,
+		CommentMinClosedAt: cfg.CommentMinClosedAt,
+		CommentMaxPerRun:   cfg.CommentMaxPerRun,
+	}
+
+	// Assign inside the guard: a typed nil stored in the interface would make
+	// the consoled pass think a fetcher is configured.
+	if cfg.Buildkite != nil {
+		syncer.Consoled = newBuildkiteClient(httpClient, cfg)
 	}
 
 	var failed bool

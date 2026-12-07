@@ -1,9 +1,12 @@
 # github-deployed-issue-sync
 
-Automatically updates GitHub Project V2 issues when their linked PRs have been deployed to production. The tool does two things:
+Automatically updates GitHub Project V2 issues when their linked PRs have been deployed to production. The tool does three things:
 
-1. **Marks issues as shipped** — Sets the status to "Shipped" when all linked PRs are deployed
+1. **Marks issues as shipped** — Sets the status to "Shipped" when all linked PRs are deployed to control
 2. **Assigns iterations** — Sets the iteration field based on when the issue was closed
+3. **Comments on deployments** — Posts a comment on the issue when its work reaches control or consoled (optional, off by default)
+
+consoled and control are deployed separately, so they are tracked from different sources: control from prodver, consoled from the Buildkite `deploy-consoled` pipeline. Only control drives the Shipped status; consoled is comment-only.
 
 ## Project board requirements
 
@@ -42,7 +45,8 @@ For the app to process an issue, it must meet these criteria:
 - Overwrite an existing iteration value — if an issue already has an iteration set, the app leaves it alone
 - Mark open issues as shipped — issues must be closed first
 - Process issues from repos the app isn't installed on — the GitHub App must have access to the repo where the issue lives
-- Close issues — the app only updates the Status and Iteration project fields
+- Close issues — the app only updates the Status and Iteration project fields, and optionally adds comments
+- Change the Shipped status based on consoled — consoled deployments are announced in comments only
 
 ## How it works
 
@@ -64,15 +68,45 @@ After the shipping pass, the tool runs a second pass over all issues with status
 3. If the close date falls in a gap between iterations, assigns the most recently ended iteration
 4. Sets the iteration field on the project item
 
+### Deployment comments
+
+Optional and disabled by default. When enabled, a third pass runs after the shipping and iteration passes and posts a comment on issues whose work has reached a deployment:
+
+- **control** — posted only for issues that transition to Shipped during that run. Items already at Shipped are never commented on, so turning this on does not touch historical issues.
+- **consoled** — posted for any board issue whose merged corp PRs are all included in the current `deploy-consoled` build. This pass deliberately does *not* skip Shipped items: work normally reaches control before consoled, so filtering on status would suppress almost every consoled comment.
+
+Each comment ends with a hidden marker, e.g.:
+
+```html
+<!-- deployed-issue-sync:consoled:abc1234 -->
+```
+
+Before posting, the tool reads the issue's existing comments and skips if a marker for that environment is already present. The match is on the `<!-- deployed-issue-sync:<env>:` **prefix**, not the full marker — the SHA changes with every deployment, so matching the whole marker would re-comment on every issue on every run. The effective guarantee is **at most one comment per issue per environment, ever**.
+
+Four guards bound the blast radius, because a comment notifies every subscriber and cannot be recalled:
+
+| Guard | Effect |
+|-------|--------|
+| `comments.enabled` | Off by default; nothing is posted until explicitly enabled |
+| `comments.min_closed_at` | Required. Issues closed before this date are never commented on — this is what stops the first run from commenting on every historical issue |
+| `comments.max_per_run` | Caps comments per run (default 10). Remaining candidates are picked up on later runs |
+| `-dry-run` | Logs `would comment` lines without any write |
+
+If existing comments cannot be read, the tool skips posting rather than risk a duplicate.
+
 ### PR detection
 
 The tool detects linked PRs through two GitHub timeline event types:
+
 - **ConnectedEvent** — PRs manually linked via the "Development" sidebar
 - **CrossReferencedEvent** — PRs that reference the issue (merged PRs only, regardless of `willCloseTarget`)
 
+Cherry-picked commits are not detected: the compare API reports them as `diverged` rather than `behind`, so an issue whose work was cherry-picked onto a release branch will not be marked shipped or commented on.
+
 ### Caching and performance
 
-- Ancestor check results are cached by commit SHA, so multiple issues linking the same PR only make one API call
+- Ancestor check results are cached per repository, deployed SHA, and commit, so multiple issues linking the same PR only make one API call. The deployed SHA is part of the key because a commit can be in the control deployment but not in consoled.
+- Existing issue comments are read lazily, only for issues that are actually deployment candidates
 - The tool paginates through all project items (100 per page)
 - Default timeout is 15 minutes to handle large projects
 
@@ -86,7 +120,7 @@ The tool detects linked PRs through two GitHub timeline event types:
 4. Set the following permissions:
    - **Repository permissions:**
      - Contents: Read-only
-     - Issues: Read-only
+     - Issues: Read and write (read-only is enough if deployment comments stay disabled)
      - Pull requests: Read-only
    - **Organization permissions:** Projects: Read and write
 5. Under "Where can this GitHub App be installed?", select **Only on this account**
@@ -130,6 +164,7 @@ GITHUB_APP_PRIVATE_KEY_PATH=/path/to/your-app.private-key.pem
 | `GITHUB_APP_INSTALLATION_ID` | Installation ID from the URL after installing on your org |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | Path to the `.pem` private key file |
 | `GITHUB_APP_PRIVATE_KEY` | Alternative: raw PEM content with literal `\n` for newlines. Takes precedence over `_PATH`. |
+| `BUILDKITE_API_TOKEN` | Required only when config.json has a `buildkite` section. Create at [buildkite.com/user/api-access-tokens](https://buildkite.com/user/api-access-tokens), scoped to the `tailscale` organization, with `read_builds` (required) and `read_pipelines` (used by `-check-buildkite`). |
 
 **config.json** — sync targets:
 
@@ -153,10 +188,61 @@ GITHUB_APP_PRIVATE_KEY_PATH=/path/to/your-app.private-key.pem
 | `github_org` | GitHub organization that owns the project |
 | `github_repo` | Repository to check merge commits against |
 | `projects` | Array of projects to sync. Each entry has `project_number` (required) and `name` (optional, for logging). |
+| `buildkite` | Optional. Consoled deployment source. Omit it entirely to disable consoled detection. |
+| `comments` | Optional. Deployment comments. Omit it entirely (or set `enabled: false`) to post nothing. |
 
 For backward compatibility, a single `"project_number": 150` field is also accepted instead of the `projects` array.
 
 Each project board is validated before syncing. Projects missing a "Shipped" status option are skipped with a warning. Projects without an "Iteration" field will still have shipping status updated but iteration assignment will be skipped.
+
+#### buildkite
+
+```json
+"buildkite": {
+  "org": "tailscale",
+  "pipeline": "deploy-consoled",
+  "branch": "main",
+  "require_job": "Deploy consoled",
+  "sha_source": "commit"
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `org` | Required. Buildkite organization slug. |
+| `pipeline` | Required. Pipeline slug — `deploy-consoled` for `https://buildkite.com/tailscale/deploy-consoled/builds`. |
+| `state` | Optional build filter, e.g. `passed`. See the warning below — this is not sufficient on its own for `deploy-consoled`. |
+| `branch` | Optional build filter, e.g. `main`. |
+| `meta_data` | Optional build meta-data filters, sent as `meta_data[key]=value`. Unused on `deploy-consoled`, which carries no custom meta-data. |
+| `require_job` | A job that must have **passed** for the build to count as a deployment. Matched exactly against the job's name or label. |
+| `scan_limit` | How many recent builds to scan for one whose `require_job` passed (default 30). |
+| `sha_source` | Where the deployed corp commit is read from: `commit` (default, the build's own commit), `meta_data:<key>`, or `env:<KEY>`. |
+
+The newest build matching the filters is treated as the current consoled deployment.
+
+**A build's `state` is not proof it deployed.** On `deploy-consoled` the deploy step sits behind a manual block ("Deploy consoled after confirming control…"). If nobody releases that block, the build still reports `state: "passed"` while the `Deploy consoled` job stays `blocked` and consoled is never updated — builds #16 and #19 are real examples. Filtering on `state` alone would announce deployments that never happened, which is why `require_job` exists. Because Buildkite cannot filter on job state, the client scans back up to `scan_limit` builds for the newest one that genuinely deployed.
+
+**Run `make check-buildkite` before setting these.** It prints the pipeline's repository, the raw meta-data/env/jobs of recent builds, and — once `require_job` is set — a `[deployed]` / `[NOT deployed]` marker per build. If the pipeline's repository is not `tailscale/corp`, `sha_source: "commit"` is wrong and the deployed corp SHA must come from meta-data or env instead.
+
+#### comments
+
+```json
+"comments": {
+  "enabled": true,
+  "min_closed_at": "2026-08-01",
+  "max_per_run": 10,
+  "control": true,
+  "consoled": true
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `enabled` | Master switch. Defaults to false. |
+| `min_closed_at` | **Required when enabled.** `2006-01-02` or RFC 3339. Issues closed before this are never commented on. Set it to roughly the day you turn comments on. |
+| `max_per_run` | Max comments per run. Omit for the default of 10; `-1` for unlimited. |
+| `control` | Comment on control deployments. Defaults to true. |
+| `consoled` | Comment on consoled deployments. Defaults to true, and requires a `buildkite` section. |
 
 ## Usage
 
@@ -167,11 +253,12 @@ Each project board is validated before syncing. Projects missing a "Shipped" sta
 | `make build` | Build the binary |
 | `make run` | Build and run |
 | `make dry-run` | Build and run in dry-run mode (logs changes without applying them, saves output to `dry-run.log`) |
-| `make check-auth` | Verify GitHub App authentication, permissions, and project access |
+| `make check-auth` | Verify GitHub App authentication, permissions, project access, and comment settings |
+| `make check-buildkite` | Print recent builds from the deploy pipeline to determine the right filters and `sha_source` |
 | `make test` | Run all tests |
 | `make clean` | Remove the built binary |
 | `make install` | Install binary to `/usr/local/bin`, config to `/etc/github-deployed-issue-sync` |
-| `make install-cron` | Install as a cron job running every 30 minutes |
+| `make install-cron` | Install as a cron job running hourly |
 | `make verify-cron` | Check that the cron job, binary, and log file are in place |
 | `make uninstall-cron` | Remove the cron job |
 
@@ -180,7 +267,9 @@ Each project board is validated before syncing. Projects missing a "Shipped" sta
 | Flag | Description |
 |------|-------------|
 | `-dry-run` | Log what would change without making any updates |
-| `-check-auth` | Print token permissions, accessible repos, and test project/issue access |
+| `-check-auth` | Print token permissions, accessible repos, comment settings, and test project/issue access |
+| `-check-buildkite` | Print recent builds from the configured deploy pipeline, then exit. Does not require GitHub credentials. |
+| `-buildkite-builds N` | Number of builds to print with `-check-buildkite` (default 5) |
 
 ### Running as a cron job
 
@@ -188,13 +277,30 @@ Each project board is validated before syncing. Projects missing a "Shipped" sta
 make install-cron
 ```
 
-This installs the binary, sets up config at `/etc/github-deployed-issue-sync/` (with `0700` permissions), creates a log file at `/var/log/github-deployed-issue-sync/`, and adds a cron entry that runs every 30 minutes.
+This installs the binary, sets up config at `/etc/github-deployed-issue-sync/` (with `0700` permissions), creates a log file at `/var/log/github-deployed-issue-sync/`, and adds a cron entry that runs hourly.
 
 To verify the installation:
 
 ```sh
 make verify-cron
 ```
+
+### Enabling deployment comments
+
+Comments are permanent and notify every subscriber, so roll them out in this order:
+
+1. Set the App's **Issues** permission to Read and write, and have an org admin approve it.
+2. Run `make check-auth` and confirm the permissions map shows `issues: write`.
+3. Run `make check-buildkite` and set `buildkite.state` / `branch` / `meta_data` / `sha_source` from what it prints. Confirm the resolved SHA resolves at the printed `github.com/.../commit/<sha>` URL.
+4. Set `comments.enabled: true` with `min_closed_at` near today and `max_per_run: 2`.
+5. Run `make dry-run` and count the candidates:
+
+   ```sh
+   grep -c "would comment" dry-run.log
+   ```
+
+   More than a handful means the cutoff is too far back.
+6. Let one hourly run go live, inspect the two real comments, then raise `max_per_run` to 10.
 
 ### Troubleshooting
 
@@ -205,3 +311,16 @@ make verify-cron
 **"shard not found in prodver output"** — The `shard_name` in config.json doesn't match any entry on the prodver page. The prodver endpoint may also return JSON (single-server) instead of HTML (multi-server table) — both formats are supported.
 
 **Context deadline exceeded** — The 15-minute timeout was reached. This can happen with very large projects on the first run. Subsequent runs are faster due to caching.
+
+**"403 creating comment" / "check that the GitHub App has Issues: write"** — The App still has Issues set to Read-only, or the permission bump hasn't been approved by an org admin. Run `make check-auth`; the permissions map must show `issues: write`.
+
+**Consoled comments never appear** — In order of likelihood:
+
+1. `sha_source` is wrong, so the resolved SHA isn't a `tailscale/corp` commit. The log will show `consoled deployment SHA not found in target repo`. Run `make check-buildkite` and check the pipeline's repository.
+2. `comments.min_closed_at` is more recent than the issues you expect — check `skip_before_cutoff` in the `deployment comment pass complete` log line.
+3. `max_per_run` was hit — check `suppressed_by_cap`.
+4. The filters match no build — the log will show `no consoled deployment found` with the filters used. If `require_job` is set and no build within `scan_limit` released its manual deploy block, this is correct behavior, not a bug.
+
+**"missing required environment variable: BUILDKITE_API_TOKEN"** — config.json has a `buildkite` section but `.env` doesn't have the token. Either add the token or remove the `buildkite` section (and set `comments.consoled: false`) to disable consoled detection.
+
+**Buildkite is down** — Consoled fetch failures are logged as warnings and skipped; the status and iteration passes still run and the tool still exits 0.

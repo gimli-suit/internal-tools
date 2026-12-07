@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -30,6 +31,35 @@ type StatusUpdater interface {
 type IterationUpdater interface {
 	UpdateItemIteration(ctx context.Context, projectID, itemID, fieldID, iterationID string) error
 }
+
+// IssueCommenter reads and posts issue comments. Reading and writing are one
+// interface because they are only ever used as a check-then-post pair: existing
+// comments are scanned for a marker before a new comment is added.
+type IssueCommenter interface {
+	ListIssueComments(ctx context.Context, owner, repo string, issueNumber int) ([]IssueComment, error)
+	CreateIssueComment(ctx context.Context, owner, repo string, issueNumber int, body string) (htmlURL string, err error)
+}
+
+// CommitChecker reports whether a commit exists in a repository.
+type CommitChecker interface {
+	CommitExists(ctx context.Context, owner, repo, sha string) (bool, error)
+}
+
+// IssueComment is an existing comment on an issue.
+type IssueComment struct {
+	ID   int64  `json:"id"`
+	Body string `json:"body"`
+}
+
+// ErrTooManyComments is returned when an issue has more comments than
+// ListIssueComments will page through. Callers must treat it as "cannot verify"
+// and skip posting rather than risk a duplicate.
+var ErrTooManyComments = errors.New("issue has too many comments to scan")
+
+const (
+	commentsPerPage = 100
+	maxCommentPages = 5
+)
 
 // Iteration represents a project iteration (sprint).
 type Iteration struct {
@@ -84,7 +114,10 @@ type Client struct {
 	RestBaseURL string
 	Org         string
 
-	ancestorCache map[string]bool // cache for IsAncestor results, keyed by commitSHA
+	// cache for IsAncestor results, keyed by "owner/repo:deployedSHA...commitSHA".
+	// The deployed SHA must be part of the key: the same commit can be contained
+	// in one deployment (control) and not another (consoled).
+	ancestorCache map[string]bool
 }
 
 func (c *Client) logWarning(msg string) {
@@ -480,16 +513,19 @@ func (c *Client) GetProjectItems(ctx context.Context, projectNumber int) (*Proje
 
 // IsAncestor checks if commitSHA is included in the history up to deployedSHA
 // using the GitHub compare API. The comparison is done as deployedSHA...commitSHA
-// which works correctly with squash-merged PRs. Results are cached by commitSHA.
+// which works correctly with squash-merged PRs. Results are cached per
+// repo + deployed SHA + commit.
 func (c *Client) IsAncestor(ctx context.Context, owner, repo, commitSHA, deployedSHA string) (bool, error) {
 	if c.ancestorCache == nil {
 		c.ancestorCache = make(map[string]bool)
 	}
-	if result, ok := c.ancestorCache[commitSHA]; ok {
+	cacheKey := owner + "/" + repo + ":" + deployedSHA + "..." + commitSHA
+	if result, ok := c.ancestorCache[cacheKey]; ok {
 		return result, nil
 	}
 
-	url := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s", c.RestBaseURL, owner, repo, deployedSHA, commitSHA)
+	// per_page=1 trims the commit list from the response; only status is used.
+	url := fmt.Sprintf("%s/repos/%s/%s/compare/%s...%s?per_page=1", c.RestBaseURL, owner, repo, deployedSHA, commitSHA)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -505,6 +541,9 @@ func (c *Client) IsAncestor(ctx context.Context, owner, repo, commitSHA, deploye
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusNotFound {
+		// Unknown commit: cache so the same missing SHA isn't re-requested for
+		// every issue that references it.
+		c.ancestorCache[cacheKey] = false
 		return false, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -523,8 +562,107 @@ func (c *Client) IsAncestor(ctx context.Context, owner, repo, commitSHA, deploye
 	// "behind" = commitSHA is behind deployedSHA (deployed)
 	// "identical" = same commit
 	isAnc := result.Status == "behind" || result.Status == "identical"
-	c.ancestorCache[commitSHA] = isAnc
+	c.ancestorCache[cacheKey] = isAnc
 	return isAnc, nil
+}
+
+// restRequest sends a REST request and, when result is non-nil and the response
+// is 2xx, decodes the body into it. The status code is always returned so
+// callers can branch on it.
+func (c *Client) restRequest(ctx context.Context, method, path string, body, result any) (int, error) {
+	var reqBody io.Reader
+	if body != nil {
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return 0, fmt.Errorf("marshaling request body: %w", err)
+		}
+		reqBody = bytes.NewReader(encoded)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.RestBaseURL+path, reqBody)
+	if err != nil {
+		return 0, fmt.Errorf("creating %s %s request: %w", method, path, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("executing %s %s: %w", method, path, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		respBody, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, fmt.Errorf("%s %s returned status %d: %s", method, path, resp.StatusCode, respBody)
+	}
+
+	if result != nil {
+		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
+			return resp.StatusCode, fmt.Errorf("decoding %s %s response: %w", method, path, err)
+		}
+	}
+	return resp.StatusCode, nil
+}
+
+// CommitExists reports whether sha resolves to a commit in owner/repo.
+// It is used as a startup sanity check on a deployed SHA: a SHA from the wrong
+// repository makes every compare return 404, which IsAncestor reports as
+// "not deployed" and would otherwise fail silently forever.
+func (c *Client) CommitExists(ctx context.Context, owner, repo, sha string) (bool, error) {
+	path := fmt.Sprintf("/repos/%s/%s/commits/%s", owner, repo, sha)
+	status, err := c.restRequest(ctx, http.MethodGet, path, nil, nil)
+	if status == http.StatusNotFound || status == http.StatusUnprocessableEntity {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ListIssueComments returns the comments on an issue, paging up to
+// maxCommentPages. If the issue has more comments than that, the comments read
+// so far are returned along with ErrTooManyComments.
+func (c *Client) ListIssueComments(ctx context.Context, owner, repo string, issueNumber int) ([]IssueComment, error) {
+	var all []IssueComment
+	for page := 1; page <= maxCommentPages; page++ {
+		path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments?per_page=%d&page=%d",
+			owner, repo, issueNumber, commentsPerPage, page)
+
+		var batch []IssueComment
+		if _, err := c.restRequest(ctx, http.MethodGet, path, nil, &batch); err != nil {
+			return all, fmt.Errorf("listing comments on %s/%s#%d: %w", owner, repo, issueNumber, err)
+		}
+		all = append(all, batch...)
+
+		if len(batch) < commentsPerPage {
+			return all, nil
+		}
+	}
+	return all, fmt.Errorf("%s/%s#%d: %w (read %d)", owner, repo, issueNumber, ErrTooManyComments, len(all))
+}
+
+// CreateIssueComment posts a comment and returns its HTML URL.
+func (c *Client) CreateIssueComment(ctx context.Context, owner, repo string, issueNumber int, body string) (string, error) {
+	path := fmt.Sprintf("/repos/%s/%s/issues/%d/comments", owner, repo, issueNumber)
+
+	var created struct {
+		HTMLURL string `json:"html_url"`
+	}
+	status, err := c.restRequest(ctx, http.MethodPost, path, map[string]string{"body": body}, &created)
+	if err != nil {
+		if status == http.StatusForbidden || status == http.StatusNotFound {
+			return "", fmt.Errorf("creating comment on %s/%s#%d: %w (check that the GitHub App has Issues: write and is installed on %s/%s)",
+				owner, repo, issueNumber, err, owner, repo)
+		}
+		return "", fmt.Errorf("creating comment on %s/%s#%d: %w", owner, repo, issueNumber, err)
+	}
+	return created.HTMLURL, nil
 }
 
 // GraphQL mutation for updating a project item's field value.

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/github-deployed-issue-sync/internal/buildkite"
 	"github.com/github-deployed-issue-sync/internal/github"
 	"github.com/github-deployed-issue-sync/internal/prodver"
 )
@@ -23,6 +24,48 @@ type Syncer struct {
 	Repo             string
 	DryRun           bool
 	Logger           *slog.Logger
+
+	// Consoled fetches the current consoled deployment from Buildkite.
+	// Nil disables consoled detection entirely.
+	Consoled buildkite.DeploymentFetcher
+	// Commenter posts deployment comments. Nil disables commenting.
+	Commenter github.IssueCommenter
+	// CommitChecker validates a deployed SHA before it is used. Optional.
+	CommitChecker github.CommitChecker
+	// Notifiers are told about each deployment comment that gets posted.
+	// Empty today; this is where a Slack notifier plugs in.
+	Notifiers []DeployNotifier
+
+	ProdverURL string // linked from control deployment comments
+
+	CommentsEnabled    bool
+	CommentControl     bool
+	CommentConsoled    bool
+	CommentMinClosedAt time.Time
+	CommentMaxPerRun   int // -1 means unlimited
+
+	// commented dedupes within a process: one Syncer is reused across projects
+	// and an issue can appear on more than one board.
+	commented       map[string]bool
+	commentsThisRun int
+}
+
+// DeployEvent describes a deployment comment that was posted.
+type DeployEvent struct {
+	Env         string
+	IssueRepo   string // "owner/repo"
+	IssueNumber int
+	IssueTitle  string
+	IssueURL    string
+	SHA         string
+	DeployURL   string
+}
+
+// DeployNotifier is told about deployments after they have been commented on.
+// Notifying only after a successful comment means the comment marker is the
+// single source of truth for "already announced", so notifiers need no state.
+type DeployNotifier interface {
+	NotifyDeployed(ctx context.Context, ev DeployEvent) error
 }
 
 // Run performs the sync for a single project: fetch deployed SHA, check project issues,
@@ -54,6 +97,11 @@ func (s *Syncer) Run(ctx context.Context, projectNumber int, projectName string)
 	targetRepo := s.Org + "/" + s.Repo
 	var updated, skipped int
 	var errs []error
+
+	// Items that transition to Shipped during this run. That transition is the
+	// "newly deployed to control" signal the control comments key off, which is
+	// what keeps them off every historical issue.
+	var newlyShipped []github.ProjectItem
 
 	var noIssue, alreadyShipped, notClosed, noPRs, unmerged, noCorpPRs, notDeployed int
 
@@ -136,6 +184,7 @@ func (s *Syncer) Run(ctx context.Context, projectNumber int, projectName string)
 		if s.DryRun {
 			logger.Info("would mark as shipped (dry-run)", "issue", item.Issue.Title, "number", item.Issue.Number, "url", issueURL)
 			updated++
+			newlyShipped = append(newlyShipped, item)
 			continue
 		}
 
@@ -145,6 +194,7 @@ func (s *Syncer) Run(ctx context.Context, projectNumber int, projectName string)
 		}
 
 		updated++
+		newlyShipped = append(newlyShipped, item)
 		logger.Info("marked as shipped", "issue", item.Issue.Title, "number", item.Issue.Number, "url", issueURL)
 	}
 
@@ -168,6 +218,10 @@ func (s *Syncer) Run(ctx context.Context, projectNumber int, projectName string)
 		iterErrs := s.assignIterations(ctx, projectData, logger)
 		errs = append(errs, iterErrs...)
 	}
+
+	// Third pass: post deployment comments. Runs last so nothing here can
+	// affect the status or iteration passes.
+	errs = append(errs, s.runCommentPass(ctx, projectData, deployedSHA, newlyShipped, logger)...)
 
 	return errors.Join(errs...)
 }

@@ -30,12 +30,18 @@ func (m *mockProjectQuerier) GetProjectItems(ctx context.Context, projectNumber 
 
 type mockAncestorChecker struct {
 	results map[string]bool // keyed by "commitSHA"
-	err     error
+	// perDeploy, when set for a deployed SHA, takes precedence over results.
+	// A commit can be in one deployment and not another.
+	perDeploy map[string]map[string]bool // deployedSHA -> commitSHA -> bool
+	err       error
 }
 
 func (m *mockAncestorChecker) IsAncestor(ctx context.Context, owner, repo, commitSHA, deployedSHA string) (bool, error) {
 	if m.err != nil {
 		return false, m.err
+	}
+	if byCommit, ok := m.perDeploy[deployedSHA]; ok {
+		return byCommit[commitSHA], nil
 	}
 	return m.results[commitSHA], nil
 }

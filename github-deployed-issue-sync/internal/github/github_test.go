@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -198,6 +199,87 @@ func TestIsAncestor_Identical(t *testing.T) {
 	}
 }
 
+// TestIsAncestor_CacheKeyIncludesDeployedSHA guards against the cache returning
+// one deployment's answer for another. The same commit can be contained in the
+// control deployment but not in the consoled one.
+func TestIsAncestor_CacheKeyIncludesDeployedSHA(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		switch r.URL.Path {
+		case "/repos/tailscale/corp/compare/control...abc":
+			w.Write([]byte(`{"status":"behind"}`))
+		case "/repos/tailscale/corp/compare/consoled...abc":
+			w.Write([]byte(`{"status":"ahead"}`))
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		HTTPClient:  srv.Client(),
+		Token:       "test-token",
+		RestBaseURL: srv.URL,
+	}
+
+	inControl, err := c.IsAncestor(context.Background(), "tailscale", "corp", "abc", "control")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !inControl {
+		t.Error("expected commit to be deployed to control")
+	}
+
+	inConsoled, err := c.IsAncestor(context.Background(), "tailscale", "corp", "abc", "consoled")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if inConsoled {
+		t.Error("expected commit NOT to be deployed to consoled (stale cache hit?)")
+	}
+
+	if requests != 2 {
+		t.Errorf("expected 2 compare requests, got %d", requests)
+	}
+
+	// Repeating either check must be served from cache.
+	if _, err := c.IsAncestor(context.Background(), "tailscale", "corp", "abc", "control"); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if requests != 2 {
+		t.Errorf("expected repeat check to be cached, got %d requests", requests)
+	}
+}
+
+func TestIsAncestor_NotFoundCached(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c := &Client{
+		HTTPClient:  srv.Client(),
+		Token:       "test-token",
+		RestBaseURL: srv.URL,
+	}
+
+	for i := 0; i < 3; i++ {
+		ok, err := c.IsAncestor(context.Background(), "tailscale", "corp", "missing", "def")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ok {
+			t.Error("expected false for unknown commit")
+		}
+	}
+	if requests != 1 {
+		t.Errorf("expected the 404 result to be cached, got %d requests", requests)
+	}
+}
+
 func TestIsAncestor_Ahead(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte(`{"status":"ahead"}`))
@@ -308,5 +390,132 @@ func TestUpdateItemStatus_Error(t *testing.T) {
 	err := c.UpdateItemStatus(context.Background(), "PVT_1", "PVTI_1", "F1", "O1")
 	if err == nil {
 		t.Fatal("expected error for GraphQL error response")
+	}
+}
+
+func TestListIssueComments_Pagination(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/tailscale/corp/issues/42/comments" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		switch r.URL.Query().Get("page") {
+		case "1":
+			comments := make([]IssueComment, commentsPerPage)
+			for i := range comments {
+				comments[i] = IssueComment{ID: int64(i), Body: "filler"}
+			}
+			json.NewEncoder(w).Encode(comments)
+		case "2":
+			json.NewEncoder(w).Encode([]IssueComment{{ID: 999, Body: "last"}})
+		default:
+			t.Errorf("unexpected page: %s", r.URL.Query().Get("page"))
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTPClient: srv.Client(), Token: "test-token", RestBaseURL: srv.URL}
+
+	comments, err := c.ListIssueComments(context.Background(), "tailscale", "corp", 42)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(comments) != commentsPerPage+1 {
+		t.Fatalf("got %d comments, want %d", len(comments), commentsPerPage+1)
+	}
+	if comments[len(comments)-1].Body != "last" {
+		t.Errorf("last comment = %q", comments[len(comments)-1].Body)
+	}
+}
+
+func TestListIssueComments_TooMany(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		comments := make([]IssueComment, commentsPerPage)
+		json.NewEncoder(w).Encode(comments)
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTPClient: srv.Client(), Token: "test-token", RestBaseURL: srv.URL}
+
+	_, err := c.ListIssueComments(context.Background(), "tailscale", "corp", 42)
+	if !errors.Is(err, ErrTooManyComments) {
+		t.Fatalf("expected ErrTooManyComments, got %v", err)
+	}
+}
+
+func TestCreateIssueComment(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		if r.URL.Path != "/repos/tailscale/corp/issues/42/comments" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		var body map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decoding request body: %v", err)
+		}
+		if body["body"] != "Deployed to consoled" {
+			t.Errorf("body = %q", body["body"])
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"id":1,"html_url":"https://github.com/tailscale/corp/issues/42#issuecomment-1"}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTPClient: srv.Client(), Token: "test-token", RestBaseURL: srv.URL}
+
+	url, err := c.CreateIssueComment(context.Background(), "tailscale", "corp", 42, "Deployed to consoled")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if url != "https://github.com/tailscale/corp/issues/42#issuecomment-1" {
+		t.Errorf("html url = %s", url)
+	}
+}
+
+func TestCreateIssueComment_ForbiddenMentionsPermission(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		w.Write([]byte(`{"message":"Resource not accessible by integration"}`))
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTPClient: srv.Client(), Token: "test-token", RestBaseURL: srv.URL}
+
+	_, err := c.CreateIssueComment(context.Background(), "tailscale", "corp", 42, "hello")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "Issues: write") {
+		t.Errorf("error should name the missing permission, got: %v", err)
+	}
+}
+
+func TestCommitExists(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/tailscale/corp/commits/known" {
+			w.Write([]byte(`{"sha":"known"}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTPClient: srv.Client(), Token: "test-token", RestBaseURL: srv.URL}
+
+	ok, err := c.CommitExists(context.Background(), "tailscale", "corp", "known")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !ok {
+		t.Error("expected known commit to exist")
+	}
+
+	ok, err = c.CommitExists(context.Background(), "tailscale", "corp", "missing")
+	if err != nil {
+		t.Fatalf("unexpected error for missing commit: %v", err)
+	}
+	if ok {
+		t.Error("expected missing commit to not exist")
 	}
 }

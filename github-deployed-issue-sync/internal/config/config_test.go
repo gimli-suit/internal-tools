@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -30,6 +31,7 @@ var appEnvVars = []string{
 	"GITHUB_APP_INSTALLATION_ID",
 	"GITHUB_APP_PRIVATE_KEY",
 	"GITHUB_APP_PRIVATE_KEY_PATH",
+	"BUILDKITE_API_TOKEN",
 }
 
 func clearEnv(t *testing.T) {
@@ -330,5 +332,220 @@ func TestLoadFromEnvFile(t *testing.T) {
 	}
 	if string(cfg.GitHubAppPrivateKey) != "from_dotenv" {
 		t.Errorf("got private key %q, want %q", cfg.GitHubAppPrivateKey, "from_dotenv")
+	}
+}
+
+// loadWith writes a config file and loads it with the app env set.
+func loadWith(t *testing.T, configJSON string, env map[string]string) (*Config, error) {
+	t.Helper()
+	dir := t.TempDir()
+	chdir(t, dir)
+	clearEnv(t)
+	setAppEnv(t)
+	for k, v := range env {
+		os.Setenv(k, v)
+		key := k
+		t.Cleanup(func() { os.Unsetenv(key) })
+	}
+	writeFile(t, dir, "config.json", configJSON)
+	return Load()
+}
+
+// The installed config predates these sections and must keep working.
+func TestLoad_NoBuildkiteOrCommentsSections(t *testing.T) {
+	cfg, err := loadWith(t, validConfig, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Buildkite != nil {
+		t.Error("expected Buildkite to be nil when no section is configured")
+	}
+	if cfg.CommentsEnabled {
+		t.Error("comments must be off by default")
+	}
+}
+
+const buildkiteConfig = `{
+  "prodver_url": "http://prodver/control",
+  "shard_name": "control",
+  "github_org": "tailscale",
+  "github_repo": "corp",
+  "project_number": 42,
+  "buildkite": {"org": "tailscale", "pipeline": "deploy-consoled", "state": "passed"}
+}`
+
+func TestLoad_BuildkiteSection(t *testing.T) {
+	cfg, err := loadWith(t, buildkiteConfig, map[string]string{"BUILDKITE_API_TOKEN": "bkua_test"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Buildkite == nil {
+		t.Fatal("expected a Buildkite config")
+	}
+	if cfg.Buildkite.Pipeline != "deploy-consoled" {
+		t.Errorf("pipeline = %q", cfg.Buildkite.Pipeline)
+	}
+	if cfg.Buildkite.SHASource != "commit" {
+		t.Errorf("sha_source should default to \"commit\", got %q", cfg.Buildkite.SHASource)
+	}
+	if cfg.BuildkiteToken != "bkua_test" {
+		t.Errorf("token = %q", cfg.BuildkiteToken)
+	}
+}
+
+func TestLoad_BuildkiteMissingToken(t *testing.T) {
+	_, err := loadWith(t, buildkiteConfig, nil)
+	if err == nil {
+		t.Fatal("expected an error when BUILDKITE_API_TOKEN is unset")
+	}
+	if !strings.Contains(err.Error(), "BUILDKITE_API_TOKEN") {
+		t.Errorf("error should name the variable, got: %v", err)
+	}
+}
+
+func TestLoad_BuildkiteMissingPipeline(t *testing.T) {
+	cfgJSON := `{
+	  "prodver_url": "http://prodver/control",
+	  "shard_name": "control",
+	  "github_org": "tailscale",
+	  "github_repo": "corp",
+	  "project_number": 42,
+	  "buildkite": {"org": "tailscale"}
+	}`
+	_, err := loadWith(t, cfgJSON, map[string]string{"BUILDKITE_API_TOKEN": "bkua_test"})
+	if err == nil {
+		t.Fatal("expected an error for a buildkite section without a pipeline")
+	}
+	if !strings.Contains(err.Error(), "pipeline") {
+		t.Errorf("error should name the missing field, got: %v", err)
+	}
+}
+
+func commentsConfig(comments string) string {
+	return `{
+	  "prodver_url": "http://prodver/control",
+	  "shard_name": "control",
+	  "github_org": "tailscale",
+	  "github_repo": "corp",
+	  "project_number": 42,
+	  "buildkite": {"org": "tailscale", "pipeline": "deploy-consoled"},
+	  "comments": ` + comments + `
+	}`
+}
+
+func TestLoad_CommentsDefaults(t *testing.T) {
+	cfg, err := loadWith(t, commentsConfig(`{"enabled": true, "min_closed_at": "2026-08-01"}`),
+		map[string]string{"BUILDKITE_API_TOKEN": "bkua_test"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.CommentsEnabled {
+		t.Error("expected comments to be enabled")
+	}
+	// Omitting the sub-switches must mean "on", not "off".
+	if !cfg.CommentControl || !cfg.CommentConsoled {
+		t.Errorf("control=%t consoled=%t, want both true", cfg.CommentControl, cfg.CommentConsoled)
+	}
+	if cfg.CommentMaxPerRun != defaultMaxCommentsPerRun {
+		t.Errorf("max_per_run = %d, want %d", cfg.CommentMaxPerRun, defaultMaxCommentsPerRun)
+	}
+	if cfg.CommentMinClosedAt.Format("2006-01-02") != "2026-08-01" {
+		t.Errorf("min_closed_at = %v", cfg.CommentMinClosedAt)
+	}
+}
+
+func TestLoad_CommentsRFC3339Cutoff(t *testing.T) {
+	cfg, err := loadWith(t, commentsConfig(`{"enabled": true, "min_closed_at": "2026-08-01T12:30:00Z"}`),
+		map[string]string{"BUILDKITE_API_TOKEN": "bkua_test"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.CommentMinClosedAt.Hour() != 12 {
+		t.Errorf("min_closed_at = %v, want the RFC 3339 time preserved", cfg.CommentMinClosedAt)
+	}
+}
+
+func TestLoad_CommentsEnabledWithoutCutoff(t *testing.T) {
+	_, err := loadWith(t, commentsConfig(`{"enabled": true}`),
+		map[string]string{"BUILDKITE_API_TOKEN": "bkua_test"})
+	if err == nil {
+		t.Fatal("expected an error: the cutoff is what prevents a backfill flood")
+	}
+	if !strings.Contains(err.Error(), "min_closed_at") {
+		t.Errorf("error should name the field, got: %v", err)
+	}
+}
+
+func TestLoad_CommentsInvalidCutoff(t *testing.T) {
+	_, err := loadWith(t, commentsConfig(`{"enabled": true, "min_closed_at": "last tuesday"}`),
+		map[string]string{"BUILDKITE_API_TOKEN": "bkua_test"})
+	if err == nil {
+		t.Fatal("expected an error for an unparseable cutoff")
+	}
+}
+
+func TestLoad_CommentsDisabledIgnoresRest(t *testing.T) {
+	cfg, err := loadWith(t, commentsConfig(`{"enabled": false}`),
+		map[string]string{"BUILDKITE_API_TOKEN": "bkua_test"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.CommentsEnabled {
+		t.Error("expected comments to stay disabled")
+	}
+}
+
+func TestLoad_ConsoledCommentsWithoutBuildkite(t *testing.T) {
+	cfgJSON := `{
+	  "prodver_url": "http://prodver/control",
+	  "shard_name": "control",
+	  "github_org": "tailscale",
+	  "github_repo": "corp",
+	  "project_number": 42,
+	  "comments": {"enabled": true, "min_closed_at": "2026-08-01"}
+	}`
+	_, err := loadWith(t, cfgJSON, nil)
+	if err == nil {
+		t.Fatal("expected an error: consoled comments need a buildkite section")
+	}
+	if !strings.Contains(err.Error(), "buildkite") {
+		t.Errorf("error should mention the buildkite section, got: %v", err)
+	}
+}
+
+func TestLoad_ControlOnlyCommentsWithoutBuildkite(t *testing.T) {
+	cfgJSON := `{
+	  "prodver_url": "http://prodver/control",
+	  "shard_name": "control",
+	  "github_org": "tailscale",
+	  "github_repo": "corp",
+	  "project_number": 42,
+	  "comments": {"enabled": true, "min_closed_at": "2026-08-01", "consoled": false}
+	}`
+	cfg, err := loadWith(t, cfgJSON, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.CommentControl || cfg.CommentConsoled {
+		t.Errorf("control=%t consoled=%t, want control only", cfg.CommentControl, cfg.CommentConsoled)
+	}
+}
+
+func TestLoad_CommentsBothDisabled(t *testing.T) {
+	_, err := loadWith(t, commentsConfig(`{"enabled": true, "min_closed_at": "2026-08-01", "control": false, "consoled": false}`),
+		map[string]string{"BUILDKITE_API_TOKEN": "bkua_test"})
+	if err == nil {
+		t.Fatal("expected an error when comments are enabled but both environments are off")
+	}
+}
+
+func TestLoad_CommentsUnlimitedCap(t *testing.T) {
+	cfg, err := loadWith(t, commentsConfig(`{"enabled": true, "min_closed_at": "2026-08-01", "max_per_run": -1}`),
+		map[string]string{"BUILDKITE_API_TOKEN": "bkua_test"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.CommentMaxPerRun != -1 {
+		t.Errorf("max_per_run = %d, want -1 (unlimited)", cfg.CommentMaxPerRun)
 	}
 }
