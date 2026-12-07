@@ -10,10 +10,10 @@ This repository holds the logic for the billing team's best goto-person bot. It'
 
 ### When a request comes into our public channel, the bot should
 
-- Review the request and run it against our knowledge base.
-- If it finds a match, apply the runbook attached to the knowledge base item
+- Review the request and run it against our [knowledge base](https://app.notion.com/p/tailscale/BGP-Runbook-40d69ad066a7801ea7f0ec16773411dd?source=copy_link).
+- If it finds a match, apply the runbook attached to the [knowledge base](https://app.notion.com/p/tailscale/BGP-Runbook-40d69ad066a7801ea7f0ec16773411dd?source=copy_link) item
 - Notify the billing BGP ([@billing-bgp](https://tailscale.slack.com/admin/user_groups)) of the action taken so that they are aware
-- If it doesn't find anything in the knowledge base, ping the ([@billing-bgp](https://tailscale.slack.com/admin/user_groups)) so that they can manually intervene. We will then learn from their action and update the knowledge base for future reference
+- If it doesn't find anything in the [knowledge base](https://app.notion.com/p/tailscale/BGP-Runbook-40d69ad066a7801ea7f0ec16773411dd?source=copy_link), ping the ([@billing-bgp](https://tailscale.slack.com/admin/user_groups)) so that they can manually intervene. We will then learn from their action and update the [knowledge base](https://app.notion.com/p/tailscale/BGP-Runbook-40d69ad066a7801ea7f0ec16773411dd?source=copy_link) for future reference
 - At the end of the day, post a summary/report of the inbound requests, actions taken, requests satisfied and requests pending in the [#billing](https://tailscale.slack.com/archives/C04KZREG0DA) channel and ping the ([@billing-bgp](https://tailscale.slack.com/admin/user_groups)) to review.
 
 ## Two: Review service health
