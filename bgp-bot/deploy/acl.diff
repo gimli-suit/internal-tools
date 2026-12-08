@@ -1,0 +1,52 @@
+# ACL changes for bgp-bot, to be applied to corp/deploy/acls/corp.hujson.
+#
+# Two edits. The tagOwners entry mirrors tag:tada (corp.hujson:1986), which
+# is the closest precedent: a service deployed to EKS by the prod operator.
+#
+# The grants section has one rule that is needed either way, and a second
+# that is only needed if the Aperture team says direct MCP access is the
+# right path. Do not apply the second speculatively — the MCP servers are
+# restricted to Aperture deliberately, and widening that should be their
+# call rather than ours.
+
+# --- 1. tagOwners -------------------------------------------------------
+# Insert alphabetically, just before "tag:tailcatmd".
+
+                "tag:bgp-bot":                                   ["tag:prod-operator"],
+
+# --- 2. grants: Aperture access (REQUIRED) ------------------------------
+# bgp-bot runs the model through Aperture, which authenticates callers by
+# tailnet identity rather than by key, so this grant is the credential.
+
+                {
+                        // Allow bgp-bot to reach Aperture for inference.
+                        "action": "accept",
+                        "src":    ["tag:bgp-bot"],
+                        "dst":    ["tag:aperture-internal:443"],
+                },
+
+# --- 3. grants: direct MCP access (ONLY IF APERTURE TEAM AGREES) --------
+# Needed only if bgp-bot connects to the MCP servers itself instead of
+# going through Aperture's connectors.
+#
+# The argument for it: corp/cmd/logzui/mcpcaller.go callerKey() gives a
+# tagged peer its own rate-limit bucket, whereas an Aperture-forwarded
+# request carrying no user identity lands in the shared anonymous bucket.
+# A recurring scheduled job should not compete there.
+#
+# The argument against it: these servers currently accept only
+# tag:aperture-internal, which looks deliberate — Aperture as the single
+# audited chokepoint for MCP. This rule widens that.
+
+                {
+                        // Allow bgp-bot to query logs via logzui-mcp on EKS.
+                        "action": "accept",
+                        "src":    ["tag:bgp-bot"],
+                        "dst":    ["tag:logzui-mcp:9431"],
+                },
+                {
+                        // Allow bgp-bot to query dashboards via grafana-mcp on EKS.
+                        "action": "accept",
+                        "src":    ["tag:bgp-bot"],
+                        "dst":    ["tag:grafana-mcp:443"],
+                },

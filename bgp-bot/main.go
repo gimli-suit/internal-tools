@@ -20,6 +20,10 @@ var (
 	envPath    = flag.String("env", ".env", "path to the environment file; real environment variables win")
 	smokeTest  = flag.Bool("smoke-test", false, "post one message per team to its configured channel, then exit")
 	preview    = flag.Bool("preview", false, "post sample findings so the message format can be reviewed before real data flows")
+	serve      = flag.Bool("serve", false, "run review cycles on each team's schedule until stopped")
+	stateDir   = flag.String("state-dir", "state", "directory holding each team's tracker state")
+	once       = flag.Bool("once", false, "with -serve, run one cycle per team and exit")
+	healthAddr = flag.String("health-addr", ":8080", "address for the /healthz endpoint")
 )
 
 func main() {
@@ -45,7 +49,14 @@ func main() {
 		return
 	}
 
-	log.Fatal("bgp-bot: no mode selected; pass -smoke-test or -preview (the review loop is not wired up yet)")
+	if *serve {
+		if err := runServe(cfg); err != nil {
+			log.Fatalf("bgp-bot: %v", err)
+		}
+		return
+	}
+
+	log.Fatal("bgp-bot: no mode selected; pass one of -serve, -smoke-test, or -preview")
 }
 
 // sampleActions are invented findings in the shape the model is asked to
