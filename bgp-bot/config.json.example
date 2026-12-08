@@ -1,0 +1,30 @@
+{
+  "teams": [
+    {
+      "name": "billing",
+      "slack": {
+        "request_channel": "C04KZREG0DA",
+        "alerts_channel": "C0APRM6PLU9",
+        "usergroup": "S0AUFU55M9V",
+        "shadow_channel": "C0CQQ6YCP2Q"
+      },
+      "pagerduty": {
+        "schedule_id": "P0A57NK",
+        "escalation_policy_id": "PP10CM3"
+      },
+      "incidentio": {
+        "enabled": true,
+        "team_filter": "billing"
+      },
+      "knowledge_base": {
+        "type": "notion",
+        "page_id": "40d69ad066a7801ea7f0ec16773411dd"
+      },
+      "log_sources": ["abacus", "legacy-billing"],
+      "dashboards": [{"uid": "Y1-z8H8Vk"}],
+      "health_cron": "*/30 * * * *",
+      "summary_cron": "0 17 * * 1-5",
+      "suppression_window": "4h"
+    }
+  ]
+}

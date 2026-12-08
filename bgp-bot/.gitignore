@@ -1,0 +1,5 @@
+bgp-bot
+.env
+config.json
+*.swp
+*.swo

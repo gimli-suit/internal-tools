@@ -1,0 +1,83 @@
+# Slack app manifest for bgp-bot.
+#
+# Create the app at https://api.slack.com/apps -> Create New App -> From an
+# app manifest, then paste this file. Doing it from a manifest rather than
+# by hand keeps the scope set reviewable and reproducible: anyone asking
+# "why can this bot read channel history?" has the answer in git.
+#
+# After creating:
+#   1. Basic Information -> App-Level Tokens -> generate a token with the
+#      connections:write scope. That is SLACK_APP_TOKEN (xapp-...).
+#   2. Install to Workspace. That yields SLACK_BOT_TOKEN (xoxb-...).
+#   3. Store both in Setec under prod/buildkite/k8s/bgp-bot/.
+#   4. Invite the bot to the shadow channel: /invite @bgp-bot in C0CQQ6YCP2Q.
+#
+# Socket Mode is enabled, so there is no request URL and no public ingress:
+# the bot opens an outbound WebSocket to Slack. This is what lets the whole
+# service live inside the tailnet with no inbound connectivity.
+
+display_information:
+  name: BGP Bot
+  description: Triages inbound requests, reviews service health, and supports on-call during incidents.
+  long_description: >-
+    BGP Bot assists each team's Best Go-To Person. It matches inbound requests
+    against the team's runbook knowledge base and posts the matching runbook for
+    a human to carry out, reviews service logs and dashboards on a schedule and
+    reports what looks broken, and during an incident helps find mitigations and
+    root cause. It recommends actions; it does not execute them.
+  background_color: "#1a1d21"
+
+features:
+  bot_user:
+    display_name: bgp-bot
+    always_online: true
+
+oauth_config:
+  scopes:
+    bot:
+      # Post messages in channels the bot has been invited to.
+      - chat:write
+      # Resolve the team's @TEAM-bgp user group and its members, so the bot
+      # can ping the current on-call and attribute an incident-channel
+      # invite to the right team.
+      - usergroups:read
+      - users:read
+      - users:read.email
+      # Read inbound requests and alert messages. History is limited to
+      # channels the bot is a member of.
+      - channels:history
+      - groups:history
+      # Resolve channel names for messages the bot posts about, and observe
+      # its own membership changes.
+      - channels:read
+      - groups:read
+      # Respond when someone addresses the bot directly.
+      - app_mentions:read
+      #
+      # Deliberately NOT requested:
+      #   channels:join, chat:write.public
+      # Incident-channel participation is opt-in by /invite, which needs no
+      # scope beyond chat:write and also works for private incident channels.
+      # Self-join would grant the bot the standing ability to put itself in
+      # any public channel, which is both broader than needed and the wrong
+      # default for a bot with production read access.
+
+settings:
+  socket_mode_enabled: true
+  org_deploy_enabled: false
+  token_rotation_enabled: false
+  interactivity:
+    is_enabled: false
+  event_subscriptions:
+    bot_events:
+      # Someone addresses the bot: "@bgp-bot join #inc-123-..." or a question.
+      - app_mention
+      # Inbound requests in a team's request channel (Requirement One) and
+      # alerts worth diagnosing (Requirements Two and Three).
+      - message.channels
+      - message.groups
+      # The bot being invited to an incident channel is what switches it
+      # into incident-support mode for that channel.
+      - member_joined_channel
+      # And being removed is how a responder turns it off again.
+      - member_left_channel
