@@ -43,6 +43,17 @@ oauth_config:
       - usergroups:read
       - users:read
       - users:read.email
+      #
+      # Deliberately NOT requested: usergroups:write.
+      #
+      # bgp-bot is intended to absorb pd-rotation-slack-sync eventually, and
+      # that will need it. It is not requested now because Slack has no
+      # per-group scope — it grants edit access to every user group in the
+      # workspace — and the bot has no use for it until the migration.
+      # Holding an unused workspace-wide write capability for months to save
+      # one approval round is the wrong trade. The migration is already a
+      # coordinated change (enable the sync here, remove the mapping there),
+      # so adding the scope and reinstalling fits naturally into it.
       # Read inbound requests and alert messages. History is limited to
       # channels the bot is a member of.
       - channels:history
