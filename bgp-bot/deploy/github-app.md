@@ -49,7 +49,14 @@ files issues and assigns them; any further access is capability it will
 never use. `Metadata: Read-only` is added automatically by GitHub and
 cannot be removed.
 
-**Where can this App be installed?** Only on this account.
+**Where can this App be installed?**
+
+- Creating it under the **organization**: *Only on this account*.
+- Creating it under a **personal account** (the temporary path above):
+  **Any account**. "Only on this account" would restrict it to your own
+  user, and it could never be installed on `tailscale`. This cannot be
+  changed later without recreating the App, so it is worth getting right
+  the first time.
 
 ## Install it
 
@@ -59,6 +66,19 @@ repositories** → pick `Billing`.
 Scoping to one repository matters. An App installed org-wide with
 `Issues: write` can file and edit issues in every repository Tailscale
 owns; scoped, its blast radius is the one repo it works in.
+
+### If the org blocks installing third-party Apps
+
+An org can require owner approval before a personally-owned App may be
+installed. If so, clicking Install sends a request and nothing happens
+until someone approves it — the same wall as creating an org-owned App.
+
+Do not wait on it to make progress. Install the App on a scratch
+repository you own instead, point `GITHUB_OWNER`/`GITHUB_REPO` at it, and
+run the verification below. That exercises the entire path — token
+minting, permissions, issue creation, template rendering, labels — and
+proves everything except that the target repo accepts it. Switching to
+`tailscale/Billing` afterwards is two environment variables.
 
 ## Collect three values
 
