@@ -151,6 +151,57 @@ response is schema-validated, which is the point of having a schema — a
 gather reply that happens to parse as JSON is not the same as one the API
 guaranteed.
 
+## Request intake (Requirement One)
+
+Intake runs as a **single process**, unlike the health review. It needs
+inference, Slack and GitHub — none of which are Aperture's customer-data
+connectors — so the no-egress split does not apply to it.
+
+```
+someone posts in the request channel
+        │
+        ├─ chatter (reaction, thanks, aside)? ──▶ silence
+        │
+        ▼
+   "Would you like me to open an issue?"
+        │
+        ├─ "no"  ──▶ acknowledge once, then stay quiet in that thread for good
+        │
+        └─ "yes"
+             │
+             ├─ required fields missing? ──▶ ask in-thread, wait
+             │                                    │
+             │        ◀───────── reply ───────────┘
+             ▼
+        file the issue, apply the support label, reply with the link
+```
+
+Four properties are load-bearing:
+
+**The author decides whether an issue exists.** Not every question needs
+tracking, and a bot that files one for each is a bot whose output nobody
+trusts.
+
+**The bot never invents a customer name or tailnet ID.** A fabricated
+tailnet ID is worse than a blank one, because someone will act on it.
+Placeholder answers — "unknown", "N/A", "TBD" — count as missing for the
+same reason.
+
+**The bot's own questions are part of the transcript** sent to the model.
+"yes" means nothing without the question it answers.
+
+**It never asks the same question twice in a row.** Whatever the reason a
+reply cannot be understood, the thread goes quiet and stays pending for
+the end-of-day summary, rather than looping in the channel. This is a
+backstop for a real failure: a field the handler branched on was missing
+from the model's schema, so it could never be answered.
+
+Note that GitHub issue *forms* cannot be submitted through the API — the
+REST endpoint takes plain markdown. The bot renders a body in the exact
+shape GitHub produces for a submitted form, and applies the template's
+label explicitly, because the web form does both and the API does
+neither.
+
 ## Noise control
 
 A bot that posts every 30 minutes gets muted. `internal/findings` exists to
@@ -206,6 +257,11 @@ how a bot earns a mute.
 | `cycle` | bot | one team's cycle: restore, review, post, persist |
 | `notify` | bot | findings → Slack messages |
 | `slack` | bot | posting, threading, bounded rate-limit retry |
+| `intake` | intake | the request conversation: ask, remember, file |
+| `github` | intake | issue creation in GitHub issue-form shape |
+| `ghauth` | intake | GitHub App tokens, cached, permission-checked at startup |
+| `socketmode` | intake | Slack event ingress over an outbound WebSocket |
+| `pagerduty` | intake | who currently holds the pager, read-only |
 | `review` | agent | one review: discover tools, prompt, parse |
 | `aperture` | agent | gateway client and the bounded two-phase agent loop |
 | `tools` | agent | namespaced tool surface over one or more MCP servers |
@@ -228,9 +284,10 @@ channel.
 
 ## What is deliberately absent
 
-- **No execute.** The bot recommends; humans act. The runbook schema carries
-  an `execution` tier so individual runbooks can be promoted later, and the
-  agent that reads untrusted Slack text is the process with no credentials.
+- **No execute.** The bot recommends; humans act. Filing an issue is the
+  only write it performs outside Slack, and closing the issue reverses it.
+  There is deliberately no mechanism for it to change a customer, an
+  account, or a subscription.
 - **No `channels:join` or `chat:write.public`.** Incident-channel
   participation is by `/invite`, so the bot cannot put itself anywhere.
 - **No Anthropic API key.** Aperture authenticates by tailnet identity.

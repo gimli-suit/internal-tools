@@ -11,8 +11,8 @@ Billing is the first team onboarded and is used as the worked example throughout
 
 ## Responsibilities
 
-1. **First responder** — triage inbound requests in a team's public request channel against
-   its runbook knowledge base.
+1. **First responder** — turn inbound requests in a team's public request channel into
+   tracked issues on the team's repository.
 2. **Service health review** — on a regular cadence, review logs and operational dashboards
    and report anomalies to the team's alerts channel.
 3. **Incident support** — during an incident, help the BGP stop customer impact first, then
@@ -20,15 +20,36 @@ Billing is the first team onboarded and is used as the worked example throughout
 
 ## One: First responder
 
-When a request arrives in the team's request channel, the bot:
+Requests arrive in Slack and scroll away. This turns them into issues nobody has to
+remember.
 
-- Matches it against the team's [knowledge base](https://app.notion.com/p/tailscale/BGP-Runbook-40d69ad066a7801ea7f0ec16773411dd?source=copy_link).
-- On a match, posts the runbook's steps in-thread and notifies the team's BGP to carry them
-  out. **The bot recommends; it does not execute.** See [Action authority](#action-authority).
-- On no match, pings the BGP for manual handling and records the gap so the knowledge base
-  can be improved.
-- At end of day, posts a summary of inbound requests, actions taken, requests satisfied, and
-  requests pending, and pings the BGP to review.
+When someone posts in the team's request channel, the bot:
+
+- Reads the message. Chatter — reactions, thank-yous, replies between colleagues — is
+  ignored entirely.
+- **Asks whether they want an issue opened.** Not every question needs tracking, and the
+  author decides, not the bot. Declining is acknowledged once, and the bot then stays
+  quiet in that thread for good.
+- If they say yes, fills in the team's
+  [support request template](https://github.com/tailscale/Billing/issues/new?template=support-request.yml)
+  from the conversation. Where a required field is missing — usually the customer name or
+  tailnet ID — it asks in-thread and waits.
+- Files the issue once it has what it needs, applies the `support` label, and replies with
+  the link, pinging the team's BGP.
+- At end of day, posts a summary of requests filed and requests still waiting on an answer.
+
+### Two things it will not do
+
+**It never invents a customer name or tailnet ID.** A fabricated tailnet ID is worse than a
+blank one, because someone will act on it. If the conversation does not say, the bot asks.
+Placeholder answers — "unknown", "N/A", "TBD" — are treated as missing for the same reason.
+
+**It never files as Sev1 or P0 by default.** Severity and priority are the bot's judgement
+and are labelled unconfirmed in the issue body. The Slack ping reaches the on-call either
+way, so an understated field costs little, while a bot routinely filing Sev1s would poison
+the signal that level exists to carry.
+
+Issues are filed **unassigned**; the team assigns during triage.
 
 ## Two: Service health review
 
@@ -88,18 +109,17 @@ channel gets a pointer, not the content.
 
 ## Action authority
 
-The bot is **recommend-only**. It reads logs, dashboards, code, and runbooks, and it writes
-Slack messages. It does not execute runbook steps.
+The bot is **recommend-only**. It reads logs, dashboards, and Slack, and it writes Slack
+messages and GitHub issues. It changes nothing about a customer, an account, or a
+subscription.
 
 This is enforced architecturally, not by prompt instruction. The `agent` process that reads
 untrusted Slack text and runs the model holds no credentials, has no shell, and has no route
 to the internet; the only thing it can produce is a report. Acting on that report is the
 `bot` process's job, and it never sees the raw evidence.
 
-Knowledge base entries carry an `execution` field (`recommend_only` | `auto`). Today the bot
-reads it and treats everything as `recommend_only`. The field exists so that promoting a
-specific, reversible, non-financial runbook to automatic execution later is a policy change
-rather than a rewrite.
+Filing an issue is the only write it performs outside Slack, and it is reversible by
+closing the issue. There is deliberately no mechanism for it to do more.
 
 ## Architecture
 
@@ -143,7 +163,6 @@ Each entry in `teams` configures one tenant:
 | `pagerduty.escalation_policy_id` | *(optional)* Team's escalation policy |
 | `incidentio.enabled` | Whether to watch incident.io for declared incidents |
 | `incidentio.team_filter` | Which incidents belong to this team |
-| `knowledge_base.page_id` | Notion page holding the team's runbooks |
 | `log_sources` | Log data sources to review |
 | `dashboards[].uid` | Grafana dashboard UIDs to review |
 | `health_cron` | Review cadence. Default `*/30 * * * *` |
