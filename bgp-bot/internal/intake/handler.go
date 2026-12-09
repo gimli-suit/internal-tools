@@ -99,12 +99,7 @@ func (h *Handler) statePath(team string) string {
 
 // Handle processes one Slack event for a team.
 func (h *Handler) Handle(ctx context.Context, team config.Team, e socketmode.Event) error {
-	// Bot messages, including the bot's own questions coming back as
-	// events. Without this the bot answers itself indefinitely.
-	if e.IsBot() || e.User == "" {
-		return nil
-	}
-	if e.Channel != team.Slack.RequestChannel {
+	if !isRequestCandidate(e) || e.Channel != team.Slack.RequestChannel {
 		return nil
 	}
 
@@ -140,6 +135,15 @@ func (h *Handler) Handle(ctx context.Context, team config.Team, e socketmode.Eve
 		return fmt.Errorf("intake: extracting request in %s: %w", threadKey, err)
 	}
 	draft.Normalize()
+
+	// Chatter: a reaction, a thank-you, an aside. Only judged for messages
+	// that start a thread — once the bot has asked a question, a terse
+	// reply in that thread is an answer, and discarding it would strand
+	// the request.
+	if draft.NotARequest && !tracked {
+		st.Seen = remember(st.Seen, e.TS)
+		return h.save(team.Name, st)
+	}
 
 	if missing := draft.Missing(); len(missing) > 0 {
 		st.Pending[threadKey] = Pending{
@@ -204,6 +208,30 @@ func (h *Handler) Handle(ctx context.Context, team config.Team, e socketmode.Eve
 	delete(st.Pending, threadKey)
 	st.Seen = remember(st.Seen, e.TS)
 	return h.save(team.Name, st)
+}
+
+// isRequestCandidate reports whether an event could be a person asking
+// for help.
+//
+// Slack delivers far more than people talking. Joins and leaves arrive as
+// messages with a subtype and cannot be replied to in a thread at all;
+// member_joined_channel has no timestamp, so it can be neither
+// deduplicated nor threaded. Both reached the handler in the first live
+// run and produced errors and junk state.
+func isRequestCandidate(e socketmode.Event) bool {
+	switch {
+	case e.Type != "message":
+		return false // member_joined_channel, reaction_added, ...
+	case e.Subtype != "":
+		return false // channel_join, message_changed, message_deleted, ...
+	case e.IsBot() || e.User == "":
+		return false // including the bot's own questions coming back
+	case e.TS == "":
+		return false // cannot be deduplicated or threaded
+	case strings.TrimSpace(e.Text) == "":
+		return false
+	}
+	return true
 }
 
 // askText asks for exactly what is missing, using the template's own

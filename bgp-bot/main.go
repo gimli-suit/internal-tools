@@ -27,6 +27,7 @@ var (
 	healthAddr = flag.String("health-addr", ":8080", "address for the bot's /healthz endpoint")
 	listenAddr = flag.String("listen-addr", ":4200", "address the agent serves reviews on")
 
+	intakeMode    = flag.Bool("intake", false, "watch each team's request channel and file support requests as GitHub issues")
 	githubCheck   = flag.Bool("github-check", false, "verify the GitHub App credential and permissions, then exit")
 	fileTestIssue = flag.Bool("file-test-issue", false, "with -github-check, actually file a test issue")
 )
@@ -61,6 +62,13 @@ func main() {
 		return
 	}
 
+	if *intakeMode {
+		if err := runIntake(cfg); err != nil {
+			log.Fatalf("bgp-bot: %v", err)
+		}
+		return
+	}
+
 	if *agentMode {
 		if err := runAgent(cfg); err != nil {
 			log.Fatalf("bgp-bot: %v", err)
@@ -75,7 +83,7 @@ func main() {
 		return
 	}
 
-	log.Fatal("bgp-bot: no mode selected; pass one of -agent, -bot, -smoke-test, -preview, or -github-check")
+	log.Fatal("bgp-bot: no mode selected; pass one of -intake, -agent, -bot, -smoke-test, -preview, or -github-check")
 }
 
 // sampleActions are invented findings in the shape the model is asked to

@@ -30,13 +30,26 @@ const APIBaseURL = "https://slack.com/api"
 // connections routinely, so disconnects are normal rather than alarming.
 const defaultReconnectDelay = 2 * time.Second
 
-// readTimeout bounds a single read. Slack sends traffic regularly; a
-// silent connection is a dead one, and noticing costs only a reconnect.
-const readTimeout = 2 * time.Minute
+// pingInterval is how often the connection is probed while idle.
+//
+// There is deliberately no deadline on Read. A quiet channel produces no
+// frames for hours, and Slack's own keepalive pings are answered inside
+// the websocket library without ever surfacing as a read — so a read
+// deadline does not detect a dead connection, it just severs a healthy
+// one. Probing explicitly is what actually distinguishes the two.
+const pingInterval = 30 * time.Second
+
+// pingTimeout is how long a probe may take before the connection is
+// treated as dead.
+const pingTimeout = 10 * time.Second
 
 // An Event is one Slack event, flattened to the fields the bot uses.
 type Event struct {
-	Type     string // "message", "app_mention", "member_joined_channel", ...
+	Type string // "message", "app_mention", "member_joined_channel", ...
+	// Subtype distinguishes a person's message (empty) from the channel
+	// bookkeeping Slack also delivers as "message": joins, leaves, edits,
+	// deletions. Those cannot be replied to in a thread.
+	Subtype  string
 	Channel  string
 	User     string
 	Text     string
@@ -111,15 +124,43 @@ func (c *Client) session(ctx context.Context) error {
 	// Slack's frames carry whole events, which can be large.
 	conn.SetReadLimit(1 << 20)
 
+	// Cancelled by the keepalive when the connection stops answering,
+	// which unblocks the read below.
+	sessionCtx, endSession := context.WithCancel(ctx)
+	defer endSession()
+	go keepalive(sessionCtx, conn, endSession)
+
 	for {
-		readCtx, cancel := context.WithTimeout(ctx, readTimeout)
-		_, data, err := conn.Read(readCtx)
-		cancel()
+		_, data, err := conn.Read(sessionCtx)
 		if err != nil {
 			return fmt.Errorf("reading: %w", err)
 		}
 		if reconnect := c.handleFrame(ctx, conn, data); reconnect {
 			return nil
+		}
+	}
+}
+
+// keepalive probes the connection until it stops answering, then ends
+// the session so Run reconnects.
+func keepalive(ctx context.Context, conn *websocket.Conn, end context.CancelFunc) {
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			pingCtx, cancel := context.WithTimeout(ctx, pingTimeout)
+			err := conn.Ping(pingCtx)
+			cancel()
+			if err != nil {
+				if ctx.Err() == nil {
+					log.Printf("socketmode: connection stopped answering: %v", err)
+				}
+				end()
+				return
+			}
 		}
 	}
 }
@@ -191,6 +232,7 @@ func parseEvent(payload json.RawMessage) (Event, bool) {
 
 	var inner struct {
 		Type     string `json:"type"`
+		Subtype  string `json:"subtype"`
 		Channel  string `json:"channel"`
 		User     string `json:"user"`
 		Text     string `json:"text"`
@@ -203,7 +245,7 @@ func parseEvent(payload json.RawMessage) (Event, bool) {
 	}
 
 	return Event{
-		Type: inner.Type, Channel: inner.Channel, User: inner.User,
+		Type: inner.Type, Subtype: inner.Subtype, Channel: inner.Channel, User: inner.User,
 		Text: inner.Text, TS: inner.TS, ThreadTS: inner.ThreadTS,
 		BotID: inner.BotID, Raw: wrapper.Event,
 	}, true

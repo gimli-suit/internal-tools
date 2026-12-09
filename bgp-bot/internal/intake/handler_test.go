@@ -385,3 +385,112 @@ func TestIssuesAreFiledUnassigned(t *testing.T) {
 		t.Errorf("filed with assignee %q, want unassigned", h.lastAssignee)
 	}
 }
+
+// --- regressions found running against real Slack ---
+
+func TestJoinAndLeaveMessagesAreIgnored(t *testing.T) {
+	// "<@U...> has joined the channel" arrives as a message with a
+	// subtype. Treating it as a request made the bot try to reply in a
+	// thread on it, which Slack rejects with cannot_reply_to_message.
+	for _, subtype := range []string{"channel_join", "channel_leave", "message_changed", "message_deleted", "thread_broadcast"} {
+		ex := &fakeExtractor{drafts: []Draft{completeDraft()}}
+		fl, po := &fakeFiler{}, &fakePoster{}
+		h := newHandler(t, ex, fl, po)
+
+		e := request("20.1", "<@U999> has joined the channel")
+		e.Subtype = subtype
+
+		if err := h.Handle(context.Background(), billing(), e); err != nil {
+			t.Fatalf("%s: %v", subtype, err)
+		}
+		if ex.calls != 0 || len(po.sent) != 0 {
+			t.Errorf("%s: acted on it — %d extractions, %d messages", subtype, ex.calls, len(po.sent))
+		}
+	}
+}
+
+func TestNonMessageEventTypesAreIgnored(t *testing.T) {
+	// member_joined_channel has no "ts" field at all, so it arrived with
+	// an empty timestamp and empty text. The bot posted a top-level ask
+	// into the channel and wrote a pending entry keyed on "".
+	ex := &fakeExtractor{drafts: []Draft{incompleteDraft()}}
+	fl, po := &fakeFiler{}, &fakePoster{}
+	h := newHandler(t, ex, fl, po)
+
+	e := socketmode.Event{Type: "member_joined_channel", Channel: "C04KZREG0DA", User: "U999"}
+
+	if err := h.Handle(context.Background(), billing(), e); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+	if ex.calls != 0 || len(po.sent) != 0 {
+		t.Errorf("acted on a non-message event — %d extractions, %d messages", ex.calls, len(po.sent))
+	}
+	if len(h.PendingRequests("billing")) != 0 {
+		t.Error("wrote pending state for a non-message event")
+	}
+}
+
+func TestEventsWithoutATimestampAreIgnored(t *testing.T) {
+	// Belt and braces: an empty timestamp cannot be deduplicated and
+	// cannot be threaded on, so nothing good comes of processing it.
+	ex := &fakeExtractor{drafts: []Draft{completeDraft()}}
+	h := newHandler(t, ex, &fakeFiler{}, &fakePoster{})
+
+	e := request("", "something")
+
+	h.Handle(context.Background(), billing(), e)
+
+	if ex.calls != 0 {
+		t.Error("processed an event with no timestamp")
+	}
+}
+
+func TestEmptyMessagesAreIgnored(t *testing.T) {
+	ex := &fakeExtractor{drafts: []Draft{completeDraft()}}
+	h := newHandler(t, ex, &fakeFiler{}, &fakePoster{})
+
+	h.Handle(context.Background(), billing(), request("21.1", "   "))
+
+	if ex.calls != 0 {
+		t.Error("processed a whitespace-only message")
+	}
+}
+
+func TestChatterIsNotTreatedAsARequest(t *testing.T) {
+	// A lone emoji is not a support request, and asking its author for a
+	// Tailnet ID is how a bot becomes annoying enough to be removed. The
+	// model decides, via a field on the draft, so this costs no extra call.
+	ex := &fakeExtractor{drafts: []Draft{{NotARequest: true}}}
+	fl, po := &fakeFiler{}, &fakePoster{}
+	h := newHandler(t, ex, fl, po)
+
+	if err := h.Handle(context.Background(), billing(), request("22.1", ":fireball:")); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+
+	if len(po.sent) != 0 {
+		t.Errorf("replied to chatter: %v", po.texts())
+	}
+	if fl.count() != 0 {
+		t.Error("filed an issue for chatter")
+	}
+	if len(h.PendingRequests("billing")) != 0 {
+		t.Error("left chatter pending, so the next reply in that thread would be treated as an answer")
+	}
+}
+
+func TestChatterInsideATrackedThreadStillCounts(t *testing.T) {
+	// Once the bot has asked a question, a short reply in that thread is
+	// an answer, not chatter — judging it in isolation would discard it.
+	ex := &fakeExtractor{drafts: []Draft{incompleteDraft(), completeDraft()}}
+	fl := &fakeFiler{}
+	h := newHandler(t, ex, fl, &fakePoster{})
+	ctx := context.Background()
+
+	h.Handle(ctx, billing(), request("23.1", "checkout broken"))
+	h.Handle(ctx, billing(), reply("23.2", "23.1", "AcmeProducts, 12345"))
+
+	if fl.count() != 1 {
+		t.Errorf("filed %d issues, want 1 — a terse answer in a tracked thread must still count", fl.count())
+	}
+}

@@ -49,6 +49,12 @@ type Draft struct {
 	CustomerName string `json:"customer_name"`
 	TailnetID    string `json:"tailnet_id"`
 	Description  string `json:"description"`
+
+	// NotARequest marks chatter: a reaction, a thank-you, a one-word
+	// aside. Asking its author for a Tailnet ID is how a bot becomes
+	// annoying enough to be removed from the channel. The model decides
+	// this as part of the same call, so it costs nothing extra.
+	NotARequest bool `json:"not_a_request"`
 }
 
 // requiredFields are the template's required fields, in template order,
