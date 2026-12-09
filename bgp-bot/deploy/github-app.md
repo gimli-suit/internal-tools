@@ -7,6 +7,26 @@ teams or leave.
 
 Same approach as `github-deployed-issue-sync`, which already does this.
 
+## TEMPORARY: a personally-owned App is in use
+
+Creating an org-owned App needs org owner or GitHub App manager
+permission, which the billing team did not have. An IT request is open to
+have one created under `tailscale`. In the meantime a **personally-owned**
+App is being used to unblock development.
+
+This must be swapped before the bot carries real traffic. A personally
+owned App is tied to one person's account: if they change teams or leave,
+the credential goes with them and nobody else can rotate its key. That is
+not an acceptable dependency for a service the on-call relies on.
+
+The swap is three environment variables — `GITHUB_APP_ID`,
+`GITHUB_APP_INSTALLATION_ID`, and a new private key — plus
+`./bgp-bot -github-check` to confirm. No code changes: the auth flow does
+not care who owns the App. GitHub also supports transferring App ownership
+to an organization, if that turns out to be easier than recreating it.
+
+**Delete this section once the org-owned App is in use.**
+
 ## Create it
 
 Organization settings → Developer settings → GitHub Apps → **New GitHub App**.
