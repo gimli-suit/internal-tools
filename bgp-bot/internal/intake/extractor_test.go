@@ -3,6 +3,7 @@ package intake
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -162,3 +163,72 @@ func (e *extractError) Error() string { return "aperture unreachable" }
 // billing() is defined in handler_test.go; this keeps the linter happy if
 // that file is ever split out.
 var _ = config.Team{}
+
+func TestSchemaCoversEveryDraftField(t *testing.T) {
+	// The schema sets additionalProperties:false, so a field the Go struct
+	// expects but the schema omits can never be returned — it arrives as a
+	// zero value with no error anywhere. That is exactly how wants_issue
+	// shipped broken: the handler branched on a field the model was never
+	// allowed to send, and asked the same question forever.
+	//
+	// Handler tests cannot catch this, because their fake extractor fills
+	// the struct directly and never goes near the schema.
+	props, ok := DraftSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatal("schema has no properties")
+	}
+
+	typ := reflect.TypeOf(Draft{})
+	for i := 0; i < typ.NumField(); i++ {
+		tag := typ.Field(i).Tag.Get("json")
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" || name == "-" {
+			continue
+		}
+		if _, present := props[name]; !present {
+			t.Errorf("Draft.%s has json tag %q but the schema omits it; the model can never set it",
+				typ.Field(i).Name, name)
+		}
+	}
+}
+
+func TestEveryDraftFieldIsRequiredBySchema(t *testing.T) {
+	// Optional fields arrive as zero values indistinguishable from a
+	// deliberate answer, which for an enum means falling into whichever
+	// branch handles the empty string.
+	required, _ := DraftSchema["required"].([]string)
+	have := map[string]bool{}
+	for _, r := range required {
+		have[r] = true
+	}
+
+	props := DraftSchema["properties"].(map[string]any)
+	for name := range props {
+		if !have[name] {
+			t.Errorf("schema property %q is not required; the model may omit it", name)
+		}
+	}
+}
+
+func TestWantsIssueEnumMatchesTheConstants(t *testing.T) {
+	props := DraftSchema["properties"].(map[string]any)
+	w, ok := props["wants_issue"].(map[string]any)
+	if !ok {
+		t.Fatal("schema has no wants_issue property")
+	}
+	enum, _ := w["enum"].([]string)
+	if len(enum) != 3 {
+		t.Fatalf("wants_issue enum = %v, want the three states", enum)
+	}
+	for _, want := range []string{WantsYes, WantsNo, WantsUnstated} {
+		var found bool
+		for _, e := range enum {
+			if e == want {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("wants_issue enum %v is missing %q", enum, want)
+		}
+	}
+}

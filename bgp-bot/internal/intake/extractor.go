@@ -56,8 +56,16 @@ func (e *ModelExtractor) Extract(ctx context.Context, team config.Team, conversa
 var DraftSchema = map[string]any{
 	"type":                 "object",
 	"additionalProperties": false,
-	"required":             []string{"not_a_request", "title", "severity", "priority", "customer_name", "tailnet_id", "description"},
+	"required": []string{"not_a_request", "wants_issue", "title", "severity",
+		"priority", "customer_name", "tailnet_id", "description"},
 	"properties": map[string]any{
+		"wants_issue": map[string]any{
+			"type": "string", "enum": WantsOptions,
+			"description": "What the conversation says about whether the author wants an issue opened. " +
+				"\"yes\" if they have agreed to one, \"no\" if they have declined, " +
+				"\"unstated\" if nobody has said either way yet. " +
+				"Judge this from the whole exchange, including the bot's own question.",
+		},
 		"not_a_request": map[string]any{
 			"type": "boolean",
 			"description": "True when this conversation is not asking the billing team for anything — " +
@@ -120,6 +128,23 @@ Choose from the options given. Both default low and both are confirmed by a huma
 ## Description
 
 Summarise what is happening, what was expected, and any reproduction steps — using only what the conversation says. Do not add diagnosis, speculation about cause, or suggested fixes. If the message is one line, the description is one line.
+
+## Whether they want an issue opened
+
+The bot asks before opening anything, so "wants_issue" reports what the
+conversation says about that:
+
+- "unstated" — nobody has raised it yet. This is the right answer for a
+  first message, before the bot has asked.
+- "yes" — the author has agreed. Any clear affirmative counts: "yes",
+  "yes please", "go ahead", "sure", "do it", "please". Read it in context:
+  an answer to "would you like me to open an issue?" is about the issue,
+  not about their underlying problem.
+- "no" — the author has declined: "no", "no thanks", "don't bother",
+  "I was just asking", "already sorted".
+
+If the bot has asked and the reply is genuinely ambiguous, use "unstated".
+Do not guess at agreement.
 
 ## Not every message is a request
 

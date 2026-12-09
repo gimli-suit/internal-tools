@@ -49,9 +49,33 @@ type Pending struct {
 	Channel   string    `json:"channel"`
 	ThreadTS  string    `json:"thread_ts"`
 	Requester string    `json:"requester"`
-	Turns     []string  `json:"turns"` // the conversation so far, oldest first
+	Turns     []Turn    `json:"turns"` // the exchange so far, oldest first
 	Missing   []string  `json:"missing"`
 	AskedAt   time.Time `json:"asked_at"`
+	// Declined records that the author said they did not want an issue.
+	// Kept rather than deleted so the bot stays quiet for the rest of the
+	// conversation instead of asking again on the next reply.
+	Declined bool `json:"declined,omitempty"`
+}
+
+// A Turn is one side of the exchange. The bot's own questions are
+// included because "yes" means nothing without the question it answers.
+type Turn struct {
+	Bot  bool   `json:"bot"`
+	Text string `json:"text"`
+}
+
+// transcript renders the exchange for the model.
+func transcript(turns []Turn) string {
+	var b strings.Builder
+	for _, t := range turns {
+		who := "them"
+		if t.Bot {
+			who = "you (the bot)"
+		}
+		fmt.Fprintf(&b, "%s: %s\n", who, t.Text)
+	}
+	return b.String()
 }
 
 // state is what survives a restart.
@@ -127,42 +151,83 @@ func (h *Handler) Handle(ctx context.Context, team config.Team, e socketmode.Eve
 		return nil
 	}
 
-	turns := pending.Turns
-	turns = append(turns, e.Text)
+	if pending.Declined {
+		// Told no already. Saying nothing more is the whole point.
+		st.Seen = remember(st.Seen, e.TS)
+		return h.save(team.Name, st)
+	}
 
-	draft, err := h.Extractor.Extract(ctx, team, strings.Join(turns, "\n---\n"))
+	turns := append(pending.Turns, Turn{Text: e.Text})
+
+	draft, err := h.Extractor.Extract(ctx, team, transcript(turns))
 	if err != nil {
 		return fmt.Errorf("intake: extracting request in %s: %w", threadKey, err)
 	}
 	draft.Normalize()
 
-	// Chatter: a reaction, a thank-you, an aside. Only judged for messages
-	// that start a thread — once the bot has asked a question, a terse
-	// reply in that thread is an answer, and discarding it would strand
-	// the request.
+	// Chatter: a reaction, a thank-you, an aside. Judged only for messages
+	// that start a thread — once the bot has asked something, a terse reply
+	// is an answer, and discarding it would strand the request.
 	if draft.NotARequest && !tracked {
 		st.Seen = remember(st.Seen, e.TS)
 		return h.save(team.Name, st)
 	}
 
-	if missing := draft.Missing(); len(missing) > 0 {
-		st.Pending[threadKey] = Pending{
-			Channel: e.Channel, ThreadTS: threadKey, Requester: e.User,
-			Turns: turns, Missing: missing, AskedAt: h.now(),
-		}
-		// Recorded only after a successful ask, so a failed post is
-		// retried on the next message rather than silently swallowed.
-		if _, err := h.Poster.PostMessage(ctx, slack.Message{
-			Channel: e.Channel, ThreadTS: threadKey, Text: askText(missing),
-		}); err != nil {
-			return fmt.Errorf("intake: asking for missing fields: %w", err)
-		}
+	save := func(p Pending) error {
+		st.Pending[threadKey] = p
 		st.Seen = remember(st.Seen, e.TS)
 		return h.save(team.Name, st)
 	}
+	// ask posts in-thread and records the bot's turn, so the model sees
+	// its own question next to whatever answers it.
+	//
+	// It refuses to repeat itself. If the last thing the bot said in this
+	// thread was the same question, asking again achieves nothing and the
+	// exchange becomes a loop — which is exactly what happened when a
+	// field the handler branched on was missing from the model's schema.
+	// Staying quiet leaves the thread pending, so it surfaces in the
+	// end-of-day summary for a human instead of filling the channel.
+	ask := func(text string, p Pending) error {
+		if lastBotTurn(p.Turns) == text {
+			return save(p)
+		}
+		if _, err := h.Poster.PostMessage(ctx, slack.Message{
+			Channel: e.Channel, ThreadTS: threadKey, Text: text,
+		}); err != nil {
+			// Not recorded: an unasked question must be retried, not
+			// silently treated as asked.
+			return fmt.Errorf("intake: replying in %s: %w", threadKey, err)
+		}
+		p.Turns = append(p.Turns, Turn{Bot: true, Text: text})
+		return save(p)
+	}
 
-	// Complete. Knowing who is on call is a nicety; capturing the request
-	// is the job, so a PagerDuty failure must not block filing.
+	base := Pending{
+		Channel: e.Channel, ThreadTS: threadKey, Requester: e.User,
+		Turns: turns, AskedAt: h.now(),
+	}
+
+	switch draft.WantsIssue {
+	case WantsNo:
+		// Acknowledged rather than ignored, so the author knows the bot
+		// heard them and will not keep asking.
+		base.Declined = true
+		return ask("Understood — I won't open an issue. Shout if you change your mind.", base)
+
+	case WantsYes:
+		// Fall through to filing.
+
+	default: // WantsUnstated
+		return ask(confirmText(), base)
+	}
+
+	if missing := draft.Missing(); len(missing) > 0 {
+		base.Missing = missing
+		return ask(askText(missing), base)
+	}
+
+	// Knowing who is on call is a nicety; capturing the request is the
+	// job, so a PagerDuty failure must not block filing.
 	onCall := ""
 	if h.OnCall != nil && team.PagerDuty.ScheduleID != "" {
 		if name, err := h.OnCall.CurrentOnCall(ctx, team.PagerDuty.ScheduleID); err == nil {
@@ -182,23 +247,17 @@ func (h *Handler) Handle(ctx context.Context, team config.Team, e socketmode.Eve
 		Requester:    "<@" + e.User + ">",
 	}, h.lastAssignee)
 	if err != nil {
-		// The thread stays pending and the event stays unseen, so the next
-		// message in it retries. Marking it handled here would drop the
-		// request entirely on a GitHub outage.
-		st.Pending[threadKey] = Pending{
-			Channel: e.Channel, ThreadTS: threadKey, Requester: e.User,
-			Turns: turns, AskedAt: h.now(),
-		}
+		// Left pending and unseen so the next message in the thread
+		// retries. Marking it handled would drop the request during a
+		// GitHub outage.
+		st.Pending[threadKey] = base
 		h.save(team.Name, st)
 		return fmt.Errorf("intake: filing request from %s: %w", threadKey, err)
 	}
 
 	if _, err := h.Poster.PostMessage(ctx, slack.Message{
-		Channel: e.Channel, ThreadTS: threadKey,
-		Text: filedText(issue, onCall, team),
+		Channel: e.Channel, ThreadTS: threadKey, Text: filedText(issue, onCall, team),
 	}); err != nil {
-		// The issue exists; failing to announce it is not worth refiling.
-		// Logged by the caller via the returned error.
 		delete(st.Pending, threadKey)
 		st.Seen = remember(st.Seen, e.TS)
 		h.save(team.Name, st)
@@ -208,6 +267,22 @@ func (h *Handler) Handle(ctx context.Context, team config.Team, e socketmode.Eve
 	delete(st.Pending, threadKey)
 	st.Seen = remember(st.Seen, e.TS)
 	return h.save(team.Name, st)
+}
+
+// lastBotTurn returns the bot's most recent message in the thread.
+func lastBotTurn(turns []Turn) string {
+	for i := len(turns) - 1; i >= 0; i-- {
+		if turns[i].Bot {
+			return turns[i].Text
+		}
+	}
+	return ""
+}
+
+// confirmText asks whether the author wants this tracked.
+func confirmText() string {
+	return "Would you like me to open an issue for the Billing team to work on, " +
+		"or is this something that doesn't need one?"
 }
 
 // isRequestCandidate reports whether an event could be a person asking
@@ -339,12 +414,20 @@ func (h *Handler) save(team string, st state) error {
 // PendingRequests returns the threads still waiting on an answer, for the
 // end-of-day summary. A request nobody replies to is never filed, so this
 // is what keeps it from vanishing.
+//
+// Declined threads are excluded. They remain tracked so the bot stays
+// quiet in them, but "I do not want an issue" is a settled outcome, not
+// an outstanding request, and listing it would make the summary read as
+// though work were going unattended.
 func (h *Handler) PendingRequests(team string) []Pending {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	st := h.load(team)
 	out := make([]Pending, 0, len(st.Pending))
 	for _, p := range st.Pending {
+		if p.Declined {
+			continue
+		}
 		out = append(out, p)
 	}
 	return out

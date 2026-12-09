@@ -132,11 +132,22 @@ func reply(ts, threadTS, text string) socketmode.Event {
 	return e
 }
 
+// completeDraft is a request the author has already confirmed they want
+// tracked. Most tests start from there; the confirmation step itself has
+// its own tests below.
 func completeDraft() Draft {
 	return Draft{
-		Title: "Checkout failing for Acme", Severity: Sev2, Priority: P1,
+		WantsIssue: WantsYes,
+		Title:      "Checkout failing for Acme", Severity: Sev2, Priority: P1,
 		CustomerName: "Acme Corp", TailnetID: "acme.com", Description: "Card declined.",
 	}
+}
+
+// unconfirmed is a draft from a thread where nobody has said yet whether
+// they want an issue.
+func unconfirmed(d Draft) Draft {
+	d.WantsIssue = WantsUnstated
+	return d
 }
 
 func incompleteDraft() Draft {
@@ -492,5 +503,185 @@ func TestChatterInsideATrackedThreadStillCounts(t *testing.T) {
 
 	if fl.count() != 1 {
 		t.Errorf("filed %d issues, want 1 — a terse answer in a tracked thread must still count", fl.count())
+	}
+}
+
+// --- confirmation step ---
+
+func TestNewRequestAsksWhetherToFileRatherThanFiling(t *testing.T) {
+	// Not every message in the channel needs an issue. The author decides,
+	// not the bot.
+	ex := &fakeExtractor{drafts: []Draft{unconfirmed(completeDraft())}}
+	fl, po := &fakeFiler{}, &fakePoster{}
+	h := newHandler(t, ex, fl, po)
+
+	if err := h.Handle(context.Background(), billing(), request("30.1", "Acme Corp acme.com checkout broken")); err != nil {
+		t.Fatalf("Handle: %v", err)
+	}
+
+	if fl.count() != 0 {
+		t.Errorf("filed %d issues without asking, want 0", fl.count())
+	}
+	if len(po.sent) != 1 {
+		t.Fatalf("sent %d messages, want 1 asking whether to file", len(po.sent))
+	}
+	ask := po.sent[0]
+	if ask.ThreadTS != "30.1" {
+		t.Errorf("asked outside the thread: thread_ts=%q", ask.ThreadTS)
+	}
+	if !strings.Contains(strings.ToLower(ask.Text), "issue") {
+		t.Errorf("the question does not mention filing an issue: %s", ask.Text)
+	}
+}
+
+func TestConfirmingFilesACompleteRequest(t *testing.T) {
+	ex := &fakeExtractor{drafts: []Draft{unconfirmed(completeDraft()), completeDraft()}}
+	fl, po := &fakeFiler{}, &fakePoster{}
+	h := newHandler(t, ex, fl, po)
+	ctx := context.Background()
+
+	h.Handle(ctx, billing(), request("31.1", "Acme Corp acme.com checkout broken"))
+	if err := h.Handle(ctx, billing(), reply("31.2", "31.1", "yes please")); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+
+	if fl.count() != 1 {
+		t.Fatalf("filed %d issues after confirmation, want 1", fl.count())
+	}
+}
+
+func TestDecliningFilesNothingAndSaysSo(t *testing.T) {
+	declined := completeDraft()
+	declined.WantsIssue = WantsNo
+	ex := &fakeExtractor{drafts: []Draft{unconfirmed(completeDraft()), declined}}
+	fl, po := &fakeFiler{}, &fakePoster{}
+	h := newHandler(t, ex, fl, po)
+	ctx := context.Background()
+
+	h.Handle(ctx, billing(), request("32.1", "quick question about invoices"))
+	if err := h.Handle(ctx, billing(), reply("32.2", "32.1", "nah, just asking")); err != nil {
+		t.Fatalf("decline: %v", err)
+	}
+
+	if fl.count() != 0 {
+		t.Errorf("filed %d issues after being told not to", fl.count())
+	}
+	if len(po.sent) != 2 {
+		t.Fatalf("sent %d messages, want 2 (the question and an acknowledgement)", len(po.sent))
+	}
+	// Declined threads stay tracked so the bot keeps quiet in them, but
+	// they are a settled outcome rather than outstanding work, so they
+	// must not appear in the end-of-day "pending requests" summary.
+	if len(h.PendingRequests("billing")) != 0 {
+		t.Error("a declined thread is reported as an outstanding request")
+	}
+}
+
+func TestDeclinedThreadStaysQuietAfterwards(t *testing.T) {
+	// Having been told no, the bot must not pipe up again later in the
+	// same conversation.
+	declined := completeDraft()
+	declined.WantsIssue = WantsNo
+	ex := &fakeExtractor{drafts: []Draft{unconfirmed(completeDraft()), declined}}
+	fl, po := &fakeFiler{}, &fakePoster{}
+	h := newHandler(t, ex, fl, po)
+	ctx := context.Background()
+
+	h.Handle(ctx, billing(), request("33.1", "question"))
+	h.Handle(ctx, billing(), reply("33.2", "33.1", "no thanks"))
+	before := len(po.sent)
+	h.Handle(ctx, billing(), reply("33.3", "33.1", "actually one more thing"))
+
+	if len(po.sent) != before {
+		t.Errorf("spoke again in a declined thread: %v", po.texts()[before:])
+	}
+	if fl.count() != 0 {
+		t.Error("filed an issue in a declined thread")
+	}
+}
+
+func TestConfirmingAnIncompleteRequestThenAsksForTheGaps(t *testing.T) {
+	ex := &fakeExtractor{drafts: []Draft{unconfirmed(incompleteDraft()), incompleteDraft(), completeDraft()}}
+	fl, po := &fakeFiler{}, &fakePoster{}
+	h := newHandler(t, ex, fl, po)
+	ctx := context.Background()
+
+	h.Handle(ctx, billing(), request("34.1", "checkout broken"))           // -> shall I file?
+	h.Handle(ctx, billing(), reply("34.2", "34.1", "yes"))                 // -> which customer?
+	h.Handle(ctx, billing(), reply("34.3", "34.1", "Acme Corp, acme.com")) // -> filed
+
+	if fl.count() != 1 {
+		t.Fatalf("filed %d issues, want 1", fl.count())
+	}
+	if len(po.sent) != 3 {
+		t.Errorf("sent %d messages, want 3 (confirm, gaps, filed): %v", len(po.sent), po.texts())
+	}
+	if !strings.Contains(po.sent[1].Text, "Customer name") {
+		t.Errorf("second message does not ask for the gaps: %s", po.sent[1].Text)
+	}
+}
+
+func TestTheBotsOwnQuestionsAreGivenToTheExtractor(t *testing.T) {
+	// "yes" is only meaningful next to the question it answers, so the
+	// model has to see both sides of the exchange.
+	ex := &fakeExtractor{drafts: []Draft{unconfirmed(completeDraft())}}
+	h := newHandler(t, ex, &fakeFiler{}, &fakePoster{})
+	ctx := context.Background()
+
+	h.Handle(ctx, billing(), request("35.1", "checkout broken"))
+	h.Handle(ctx, billing(), reply("35.2", "35.1", "yes"))
+
+	ex.mu.Lock()
+	defer ex.mu.Unlock()
+	if !strings.Contains(strings.ToLower(ex.lastConv), "issue") {
+		t.Errorf("the extractor never saw the bot's question:\n%s", ex.lastConv)
+	}
+	if !strings.Contains(ex.lastConv, "yes") {
+		t.Errorf("the extractor never saw the answer:\n%s", ex.lastConv)
+	}
+}
+
+func TestChatterIsNotEvenAskedAbout(t *testing.T) {
+	// Asking "shall I file an issue?" in reply to an emoji is worse noise
+	// than the filing it replaces.
+	ex := &fakeExtractor{drafts: []Draft{{NotARequest: true}}}
+	fl, po := &fakeFiler{}, &fakePoster{}
+	h := newHandler(t, ex, fl, po)
+
+	h.Handle(context.Background(), billing(), request("36.1", ":fireball:"))
+
+	if len(po.sent) != 0 {
+		t.Errorf("asked about chatter: %v", po.texts())
+	}
+}
+
+func TestTheBotNeverAsksTheSameQuestionTwiceInARow(t *testing.T) {
+	// A model that will not answer a question, for any reason, must not
+	// produce an endless exchange. This happened for real: wants_issue was
+	// missing from the schema, so the model could never report it, and the
+	// bot asked the same thing on every reply.
+	//
+	// The underlying bug is fixed and guarded separately; this is the
+	// backstop that keeps the whole class of failure out of the channel.
+	ex := &fakeExtractor{drafts: []Draft{unconfirmed(completeDraft())}} // always unstated
+	fl, po := &fakeFiler{}, &fakePoster{}
+	h := newHandler(t, ex, fl, po)
+	ctx := context.Background()
+
+	h.Handle(ctx, billing(), request("40.1", "checkout broken"))
+	for i := 2; i <= 6; i++ {
+		h.Handle(ctx, billing(), reply(fmt.Sprintf("40.%d", i), "40.1", "yes"))
+	}
+
+	if n := len(po.sent); n > 1 {
+		t.Errorf("sent %d messages for one unanswered question, want 1: %v", n, po.texts())
+	}
+	if fl.count() != 0 {
+		t.Error("filed an issue without confirmation")
+	}
+	// The thread stays pending so a human sees it in the daily summary
+	// rather than it being silently abandoned.
+	if len(h.PendingRequests("billing")) != 1 {
+		t.Error("the stuck thread is not reported as pending")
 	}
 }

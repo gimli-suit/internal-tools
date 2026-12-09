@@ -35,6 +35,16 @@ const (
 	DefaultPriority = P2
 )
 
+// What the conversation says about wanting an issue filed.
+const (
+	WantsYes      = "yes"
+	WantsNo       = "no"
+	WantsUnstated = "unstated" // nobody has said either way yet
+)
+
+// WantsOptions is the enum sent to the model.
+var WantsOptions = []string{WantsYes, WantsNo, WantsUnstated}
+
 // SeverityOptions and PriorityOptions are the dropdowns, in template order.
 var (
 	SeverityOptions = []string{Sev1, Sev2, Sev3, Sev4}
@@ -49,6 +59,12 @@ type Draft struct {
 	CustomerName string `json:"customer_name"`
 	TailnetID    string `json:"tailnet_id"`
 	Description  string `json:"description"`
+
+	// WantsIssue is what the conversation says about whether the author
+	// wants this tracked. Not every message needs an issue, and the
+	// author decides rather than the bot — so a request is only filed
+	// once this reads WantsYes.
+	WantsIssue string `json:"wants_issue"`
 
 	// NotARequest marks chatter: a reaction, a thank-you, a one-word
 	// aside. Asking its author for a Tailnet ID is how a bot becomes
