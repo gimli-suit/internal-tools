@@ -10,7 +10,6 @@ import (
 
 	"github.com/bgp-bot/internal/aperture"
 	"github.com/bgp-bot/internal/config"
-	"github.com/bgp-bot/internal/findings"
 )
 
 var epoch = time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
@@ -71,17 +70,16 @@ const oneFinding = `{"findings":[{
 func TestRunReportsAFindingAndAttributesItToTheTeam(t *testing.T) {
 	a := &fakeAnalyzer{reply: oneFinding}
 	r := newReviewer(a, &fakeTools{})
-	tr := findings.NewTracker(4 * time.Hour)
 
-	res, err := r.Run(context.Background(), billingTeam(), tr, epoch)
+	obs, err := r.Run(context.Background(), billingTeam(), epoch)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
-	if len(res.Actions) != 1 {
-		t.Fatalf("got %d actions, want 1: %+v", len(res.Actions), res.Actions)
+	if len(obs.Findings) != 1 {
+		t.Fatalf("got %d findings, want 1: %+v", len(obs.Findings), obs.Findings)
 	}
-	got := res.Actions[0].Finding
+	got := obs.Findings[0]
 	if got.Team != "billing" {
 		t.Errorf("Team = %q, want billing — the model does not set it, the reviewer must", got.Team)
 	}
@@ -90,29 +88,11 @@ func TestRunReportsAFindingAndAttributesItToTheTeam(t *testing.T) {
 	}
 }
 
-func TestRunSuppressesARepeatOnTheNextCycle(t *testing.T) {
-	a := &fakeAnalyzer{reply: oneFinding}
-	r := newReviewer(a, &fakeTools{})
-	tr := findings.NewTracker(4 * time.Hour)
-
-	if _, err := r.Run(context.Background(), billingTeam(), tr, epoch); err != nil {
-		t.Fatalf("first run: %v", err)
-	}
-	res, err := r.Run(context.Background(), billingTeam(), tr, epoch.Add(30*time.Minute))
-	if err != nil {
-		t.Fatalf("second run: %v", err)
-	}
-
-	if len(res.Actions) != 0 {
-		t.Errorf("got %d actions on the repeat cycle, want 0: %+v", len(res.Actions), res.Actions)
-	}
-}
-
 func TestRunDiscoversToolsBeforeAsking(t *testing.T) {
 	ft := &fakeTools{}
 	r := newReviewer(&fakeAnalyzer{reply: `{"findings":[]}`}, ft)
 
-	if _, err := r.Run(context.Background(), billingTeam(), findings.NewTracker(time.Hour), epoch); err != nil {
+	if _, err := r.Run(context.Background(), billingTeam(), epoch); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -127,13 +107,13 @@ func TestUnreachableServersAreReportedNotHidden(t *testing.T) {
 	ft := &fakeTools{unavailable: []string{"grafana: connection refused"}}
 	r := newReviewer(&fakeAnalyzer{reply: `{"findings":[]}`}, ft)
 
-	res, err := r.Run(context.Background(), billingTeam(), findings.NewTracker(time.Hour), epoch)
+	obs, err := r.Run(context.Background(), billingTeam(), epoch)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
-	if len(res.Unavailable) != 1 || !strings.Contains(res.Unavailable[0], "grafana") {
-		t.Errorf("Unavailable = %v, want the grafana failure surfaced", res.Unavailable)
+	if len(obs.Unavailable) != 1 || !strings.Contains(obs.Unavailable[0], "grafana") {
+		t.Errorf("Unavailable = %v, want the grafana failure surfaced", obs.Unavailable)
 	}
 }
 
@@ -142,41 +122,13 @@ func TestDiscoveryFailureFailsTheCycle(t *testing.T) {
 	a := &fakeAnalyzer{reply: `{"findings":[]}`}
 	r := newReviewer(a, ft)
 
-	_, err := r.Run(context.Background(), billingTeam(), findings.NewTracker(time.Hour), epoch)
+	_, err := r.Run(context.Background(), billingTeam(), epoch)
 
 	if err == nil {
 		t.Fatal("got nil error when no tools were reachable")
 	}
 	if a.calls != 0 {
 		t.Error("asked the model to review with no tools available; it would report no problems")
-	}
-}
-
-func TestModelErrorFailsTheCycleWithoutTouchingTrackerState(t *testing.T) {
-	// A failed cycle must not look like "the problem went away", or two
-	// consecutive failures would post a false recovery.
-	tr := findings.NewTracker(4 * time.Hour)
-	ok := newReviewer(&fakeAnalyzer{reply: oneFinding}, &fakeTools{})
-	if _, err := ok.Run(context.Background(), billingTeam(), tr, epoch); err != nil {
-		t.Fatalf("seeding run: %v", err)
-	}
-
-	broken := newReviewer(&fakeAnalyzer{err: fmt.Errorf("aperture unreachable")}, &fakeTools{})
-	for i := 1; i <= 2; i++ {
-		if _, err := broken.Run(context.Background(), billingTeam(), tr, epoch.Add(time.Duration(i)*30*time.Minute)); err == nil {
-			t.Fatalf("run %d: got nil error from a failing model", i)
-		}
-	}
-
-	// The problem is still live; a third, working cycle must still suppress it.
-	res, err := ok.Run(context.Background(), billingTeam(), tr, epoch.Add(90*time.Minute))
-	if err != nil {
-		t.Fatalf("recovery run: %v", err)
-	}
-	for _, a := range res.Actions {
-		if a.Kind == findings.Recovered {
-			t.Error("posted a recovery after failed cycles; absence of evidence is not evidence of recovery")
-		}
 	}
 }
 
@@ -187,7 +139,7 @@ func TestPromptTellsTheModelToKeepClassStable(t *testing.T) {
 	a := &fakeAnalyzer{reply: `{"findings":[]}`}
 	r := newReviewer(a, &fakeTools{})
 
-	if _, err := r.Run(context.Background(), billingTeam(), findings.NewTracker(time.Hour), epoch); err != nil {
+	if _, err := r.Run(context.Background(), billingTeam(), epoch); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -205,7 +157,7 @@ func TestPromptAsksForFailuresNotStatisticalAnomalies(t *testing.T) {
 	a := &fakeAnalyzer{reply: `{"findings":[]}`}
 	r := newReviewer(a, &fakeTools{})
 
-	if _, err := r.Run(context.Background(), billingTeam(), findings.NewTracker(time.Hour), epoch); err != nil {
+	if _, err := r.Run(context.Background(), billingTeam(), epoch); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 
@@ -225,7 +177,7 @@ func TestTeamContextGoesInTheUserTurnNotTheSystemPrompt(t *testing.T) {
 	a := &fakeAnalyzer{reply: `{"findings":[]}`}
 	r := newReviewer(a, &fakeTools{})
 
-	if _, err := r.Run(context.Background(), billingTeam(), findings.NewTracker(time.Hour), epoch); err != nil {
+	if _, err := r.Run(context.Background(), billingTeam(), epoch); err != nil {
 		t.Fatalf("Run: %v", err)
 	}
 

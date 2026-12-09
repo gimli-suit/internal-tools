@@ -26,14 +26,14 @@ type fakeReviewer struct {
 	calls    int
 }
 
-func (f *fakeReviewer) Run(ctx context.Context, team config.Team, tr *findings.Tracker, now time.Time) (review.Result, error) {
+func (f *fakeReviewer) Run(ctx context.Context, team config.Team, now time.Time) (review.Observation, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.calls++
 	if f.err != nil {
-		return review.Result{}, f.err
+		return review.Observation{}, f.err
 	}
-	return review.Result{Actions: tr.Observe(now, f.observed)}, nil
+	return review.Observation{Findings: f.observed}, nil
 }
 
 // fakePoster records posts and can be made to fail.
@@ -278,5 +278,31 @@ func TestStateFileNameIsSafeForAwkwardTeamNames(t *testing.T) {
 	}
 	if strings.Contains(entries[0].Name(), "/") || strings.Contains(entries[0].Name(), "..") {
 		t.Errorf("state file name %q escapes the state directory", entries[0].Name())
+	}
+}
+
+func TestConsecutiveFailedCyclesDoNotProduceAFalseRecovery(t *testing.T) {
+	// Moved here from review when the tracker moved. Two failed cycles must
+	// not look like two quiet cycles: the problem is still live, and an
+	// all-clear would be actively misleading.
+	rv := &fakeReviewer{observed: []findings.Finding{webhookFinding()}}
+	p := &fakePoster{}
+	r, dir := newRunner(t, rv, p)
+	if err := r.RunTeam(context.Background(), billing(), epoch); err != nil {
+		t.Fatalf("seeding cycle: %v", err)
+	}
+
+	broken := &fakeReviewer{err: fmt.Errorf("aperture unreachable")}
+	rb := &Runner{Reviewer: broken, Poster: p, StateDir: dir}
+	for i := 1; i <= 2; i++ {
+		if err := rb.RunTeam(context.Background(), billing(), epoch.Add(time.Duration(i)*30*time.Minute)); err == nil {
+			t.Fatalf("failed cycle %d returned nil error", i)
+		}
+	}
+
+	for _, m := range p.posted {
+		if strings.Contains(strings.ToLower(m.Text), "recovered") {
+			t.Error("posted a recovery after failed cycles; absence of evidence is not evidence of recovery")
+		}
 	}
 }

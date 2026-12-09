@@ -1,5 +1,10 @@
-# Every bgp-bot pod starts from deny-all, in and out; each rule below opens
-# one path. Structure copied from corp/deploy/k8s/tada/networkpolicy.yaml.
+# Every pod starts from deny-all, in and out; each rule below opens exactly
+# one path. Structure follows corp/deploy/k8s/tada/networkpolicy.yaml.
+#
+# The agent policy is the one that matters. It has no rule permitting
+# 0.0.0.0/0, which is what makes "the agent cannot reach the internet" a
+# fact about the cluster rather than a claim in a document. Aperture's
+# customer-data connectors depend on that being true.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -20,44 +25,76 @@ spec:
   egress:
     - to:
         - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
           podSelector:
-            matchLabels:
-              k8s-app: kube-dns
+            matchLabels: {k8s-app: kube-dns}
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
 ---
+# The agent: in from the bot, out to Aperture's egress proxy. Nothing else.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: bgp-bot
+  name: agent
   namespace: bgp-bot
 spec:
   podSelector:
-    matchLabels:
-      app: bgp-bot
+    matchLabels: {app: agent}
   policyTypes: [Ingress, Egress]
   ingress:
-    # Prometheus scrapes health over the pod network.
     - from:
-        - ipBlock:
-            cidr: 172.31.0.0/16
+        - podSelector:
+            matchLabels: {app: bot}
+      ports:
+        - {protocol: TCP, port: 4200}
+    # Kubelet probes arrive from the node, over the VPC range.
+    - from:
+        - ipBlock: {cidr: 172.31.0.0/16}
+      ports:
+        - {protocol: TCP, port: 4200}
+  egress:
+    # Aperture, through this namespace's egress Service. Selecting the
+    # operator's proxy pods by the labels the operator sets means this
+    # cannot be widened by accident into general internet access.
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: tailscale}
+          podSelector:
+            matchLabels:
+              tailscale.com/parent-resource: aperture
+              tailscale.com/parent-resource-ns: bgp-bot
+              tailscale.com/parent-resource-type: svc
+      ports:
+        - {protocol: TCP, port: 80}
+        - {protocol: TCP, port: 443}
+---
+# The bot: in from the kubelet, out to the agent and to the internet.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: bot
+  namespace: bgp-bot
+spec:
+  podSelector:
+    matchLabels: {app: bot}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - ipBlock: {cidr: 172.31.0.0/16}
       ports:
         - {protocol: TCP, port: 8080}
   egress:
-    # The pod is a tsnet node, so tailnet traffic to Aperture and the MCP
-    # servers leaves as WireGuard to DERP or a direct peer, not as plain
-    # HTTPS to a cluster Service. That is why this is a broad egress rule
-    # rather than a Service selector: the destination is chosen by tailnet
-    # ACL, which is the real control (see deploy/acl.diff), not by
-    # NetworkPolicy.
+    - to:
+        - podSelector:
+            matchLabels: {app: agent}
+      ports:
+        - {protocol: TCP, port: 4200}
+    # Slack, PagerDuty, incident.io. Private ranges are excluded so this
+    # cannot become a path back into the cluster or the tailnet.
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
-            except: [169.254.0.0/16]
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16]
       ports:
-        - {protocol: TCP, port: 443}  # Slack, tailnet control, DERP
-        - {protocol: UDP, port: 41641} # tailnet direct connections
-        - {protocol: UDP, port: 3478}  # STUN
+        - {protocol: TCP, port: 443}

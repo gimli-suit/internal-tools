@@ -17,6 +17,11 @@ type Config struct {
 	GrafanaMCPURL   string
 	LogzuiMCPURL    string
 
+	// AgentURL and AgentToken connect the bot to the agent. The token is
+	// generated at deploy time, not held in Setec, mirroring tada-tokens.
+	AgentURL   string
+	AgentToken string
+
 	PagerDutyToken  string
 	IncidentIOToken string
 	NotionToken     string
@@ -39,6 +44,8 @@ func Load(configPath, envPath string) (*Config, error) {
 		ApertureBaseURL: os.Getenv("APERTURE_BASE_URL"),
 		GrafanaMCPURL:   os.Getenv("GRAFANA_MCP_URL"),
 		LogzuiMCPURL:    os.Getenv("LOGZUI_MCP_URL"),
+		AgentURL:        os.Getenv("AGENT_URL"),
+		AgentToken:      os.Getenv("AGENT_TOKEN"),
 		PagerDutyToken:  os.Getenv("PAGERDUTY_API_TOKEN"),
 		IncidentIOToken: os.Getenv("INCIDENTIO_API_TOKEN"),
 		NotionToken:     os.Getenv("NOTION_API_TOKEN"),

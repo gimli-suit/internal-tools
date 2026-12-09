@@ -14,20 +14,19 @@ which is the closer precedent given the code lives in `internal-tools`.
 
 ## Two deviations from the approved plan
 
-**A Deployment, not CronJobs.** The plan specified CronJobs, matching the
-other tools in `internal-tools`. That is wrong once the pod is a tsnet node:
-a CronJob would join and leave the tailnet every 30 minutes, churning node
-state for no benefit. A long-running Deployment that sleeps between cycles
-keeps one stable identity, and Milestone 2 needs a long-running process
-regardless for the Slack Socket Mode connection.
+See [`../ARCHITECTURE.md`](../ARCHITECTURE.md) for the full reasoning.
 
-**tsnet in the binary, not an operator egress Service.** `tada` uses the
-Tailscale operator's egress Services. That does not work here, because
-Aperture authenticates and attributes callers by tailnet whois: behind an
-operator proxy it would see the proxy, not `tag:bgp-bot`. As a tsnet node it
-sees the bot. That matters for rate limiting, for audit, and for any
-per-identity connector grant the Aperture team may want to make. The pattern
-is `corp/deploy/k8s/logzui-mcp/`, which does exactly this.
+**Two Deployments, not CronJobs.** Aperture grants customer-data connectors
+only to callers with no internet egress, and the bot needs internet egress
+for Slack. So reading and posting are separate pods, and both are
+long-running — Milestone 2 needs that anyway for Slack Socket Mode.
+
+**Operator egress Services, not tsnet.** Embedding tsnet would require UDP
+to STUN/DERP and TCP 443 to control, which is arbitrary internet egress by
+another name, and would make the no-egress posture claim untrue. The
+operator's proxy carries `tag:bgp-bot` instead, and the agent pod reaches it
+on a ClusterIP with no internet access at all. Same pattern as
+`corp/deploy/k8s/tada/`.
 
 ## Order of operations
 
@@ -39,23 +38,31 @@ is `corp/deploy/k8s/logzui-mcp/`, which does exactly this.
    authenticates by tailnet identity.
 3. **Create the ECR repo and Buildkite pipeline**, matching `deploy-tada`
    and `deploy-grafana-mcp`.
-4. **Apply the manifests** — namespace, rbac, pvc, networkpolicy, then the
-   ConfigMap holding `config.json`, then the deployment.
-5. **Bootstrap the tailnet node**, which needs cluster write access
-   (`group:infra`, `group:security`, `group:oncall`, or a tailnet admin):
+4. **Generate the shared agent token** so the bot can authenticate to the
+   agent, mirroring `tada-tokens`:
 
    ```sh
-   ./tool/go run ./cmd/tsnetk8sboot ./deploy/k8s/bgp-bot < authkey.txt
+   kubectl -n bgp-bot create secret generic bgp-bot-tokens \
+     --from-literal=agent-api="$(openssl rand -hex 32)"
    ```
 
+5. **Apply the manifests** — namespace, networkpolicy, egress, the ConfigMap
+   holding `config.json`, then bot and agent.
 6. **Invite the bot** to each team's channels: `/invite @bgpbot`.
+
+No tailnet node bootstrap is needed: the Tailscale operator provisions the
+egress proxy from the annotation on `egress.yaml`.
 
 ## Verifying a deploy
 
 ```sh
 kubectl -n bgp-bot get pods
-kubectl -n bgp-bot logs deploy/bgp-bot
-kubectl -n bgp-bot exec deploy/bgp-bot -- ls -la /var/lib/bgp-bot   # per-team state
+kubectl -n bgp-bot logs deploy/bot
+kubectl -n bgp-bot logs deploy/agent
+kubectl -n bgp-bot exec deploy/bot -- ls -la /var/lib/bgp-bot   # per-team state
+
+# The agent must NOT be able to reach the internet. This should fail.
+kubectl -n bgp-bot exec deploy/agent -- wget -qO- --timeout=5 https://slack.com || echo "correctly blocked"
 ```
 
 A healthy first boot logs the tailnet node coming up, then one review cycle

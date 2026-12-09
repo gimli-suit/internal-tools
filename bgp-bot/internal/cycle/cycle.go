@@ -21,9 +21,14 @@ import (
 	"github.com/bgp-bot/internal/slack"
 )
 
-// A Reviewer performs one review. *review.Reviewer satisfies it.
+// A Reviewer performs one review and reports what it saw.
+//
+// Satisfied both by *review.Reviewer, which runs in-process, and by
+// *agentapi.Client, which calls the agent over HTTP. That is the seam the
+// deployment splits along: the reviewer has no credentials and no internet
+// egress, this side has both.
 type Reviewer interface {
-	Run(ctx context.Context, team config.Team, tracker *findings.Tracker, now time.Time) (review.Result, error)
+	Run(ctx context.Context, team config.Team, now time.Time) (review.Observation, error)
 }
 
 // A Poster sends a Slack message. *slack.Client satisfies it.
@@ -67,15 +72,18 @@ func (r *Runner) RunTeam(ctx context.Context, team config.Team, now time.Time) e
 	}
 	tracker.Restore(state)
 
-	result, err := r.Reviewer.Run(ctx, team, tracker, now)
+	obs, err := r.Reviewer.Run(ctx, team, now)
 	if err != nil {
-		// State is deliberately not saved. The cycle did not happen, and
-		// recording it as "nothing observed" would advance the quiet
-		// counters toward a false recovery.
+		// State is deliberately not saved, and the tracker is never told
+		// about this cycle. Recording it as "nothing observed" would
+		// advance the quiet counters toward a false recovery.
 		return fmt.Errorf("cycle: %s: %w", team.Name, err)
 	}
 
-	msgs := notify.Messages(team, result.Actions, result.Unavailable)
+	// Only now, with a real observation in hand, does the tracker advance.
+	actions := tracker.Observe(now, obs.Findings)
+
+	msgs := notify.Messages(team, actions, obs.Unavailable)
 	for i, m := range msgs {
 		if _, err := r.Poster.PostMessage(ctx, m); err != nil {
 			// Also deliberately not saved. The alternative — persisting

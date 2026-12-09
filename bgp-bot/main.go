@@ -20,10 +20,12 @@ var (
 	envPath    = flag.String("env", ".env", "path to the environment file; real environment variables win")
 	smokeTest  = flag.Bool("smoke-test", false, "post one message per team to its configured channel, then exit")
 	preview    = flag.Bool("preview", false, "post sample findings so the message format can be reviewed before real data flows")
-	serve      = flag.Bool("serve", false, "run review cycles on each team's schedule until stopped")
+	agentMode  = flag.Bool("agent", false, "serve reviews over HTTP; no credentials, no internet egress")
+	botMode    = flag.Bool("bot", false, "drive the schedule, post to Slack, own the state")
 	stateDir   = flag.String("state-dir", "state", "directory holding each team's tracker state")
-	once       = flag.Bool("once", false, "with -serve, run one cycle per team and exit")
-	healthAddr = flag.String("health-addr", ":8080", "address for the /healthz endpoint")
+	once       = flag.Bool("once", false, "with -bot, run one cycle per team and exit")
+	healthAddr = flag.String("health-addr", ":8080", "address for the bot's /healthz endpoint")
+	listenAddr = flag.String("listen-addr", ":4200", "address the agent serves reviews on")
 )
 
 func main() {
@@ -49,14 +51,21 @@ func main() {
 		return
 	}
 
-	if *serve {
-		if err := runServe(cfg); err != nil {
+	if *agentMode {
+		if err := runAgent(cfg); err != nil {
 			log.Fatalf("bgp-bot: %v", err)
 		}
 		return
 	}
 
-	log.Fatal("bgp-bot: no mode selected; pass one of -serve, -smoke-test, or -preview")
+	if *botMode {
+		if err := runBot(cfg); err != nil {
+			log.Fatalf("bgp-bot: %v", err)
+		}
+		return
+	}
+
+	log.Fatal("bgp-bot: no mode selected; pass one of -agent, -bot, -smoke-test, or -preview")
 }
 
 // sampleActions are invented findings in the shape the model is asked to

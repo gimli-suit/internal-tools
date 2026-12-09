@@ -39,13 +39,19 @@ type Reviewer struct {
 	Effort string
 }
 
-// A Result is one cycle's outcome.
-type Result struct {
-	// Actions is what the tracker decided is worth posting.
-	Actions []findings.Action
+// An Observation is what one review saw, before any judgement about
+// whether it is worth saying.
+//
+// Deciding that is the tracker's job, and the tracker lives in a different
+// process: the reviewer runs with no credentials and no internet egress,
+// while the component that holds state and posts to Slack has both. So the
+// reviewer reports what is broken and stops there.
+type Observation struct {
+	// Findings is everything the model reported this cycle, unfiltered.
+	Findings []findings.Finding `json:"findings"`
 	// Unavailable names evidence sources that could not be read, so a quiet
 	// result is not mistaken for a clean bill of health.
-	Unavailable []string
+	Unavailable []string `json:"unavailable,omitempty"`
 }
 
 // modelFinding is the shape the model returns.
@@ -63,13 +69,13 @@ type modelReply struct {
 	Findings []modelFinding `json:"findings"`
 }
 
-// Run performs one review cycle for team at time now.
-func (r *Reviewer) Run(ctx context.Context, team config.Team, tracker *findings.Tracker, now time.Time) (Result, error) {
+// Run performs one review for team at time now.
+func (r *Reviewer) Run(ctx context.Context, team config.Team, now time.Time) (Observation, error) {
 	// Discovery first: with no reachable evidence source the model would be
 	// asked to review nothing and would correctly report no problems, which
 	// is indistinguishable from a healthy service.
 	if err := r.Tools.Discover(ctx); err != nil {
-		return Result{}, fmt.Errorf("review: %s: %w", team.Name, err)
+		return Observation{}, fmt.Errorf("review: %s: %w", team.Name, err)
 	}
 
 	effort := r.Effort
@@ -85,10 +91,11 @@ func (r *Reviewer) Run(ctx context.Context, team config.Team, tracker *findings.
 		Effort: effort,
 	}, r.Tools, &reply)
 	if err != nil {
-		// Returned without touching the tracker. A failed cycle must not be
-		// recorded as "nothing was observed", or two consecutive failures
-		// would post a false recovery for a problem that is still live.
-		return Result{}, fmt.Errorf("review: %s: %w", team.Name, err)
+		// An error, never an empty Observation. A failed cycle must not be
+		// indistinguishable from a clean one, or two consecutive failures
+		// would advance the caller's quiet counters toward a false recovery
+		// for a problem that is still live.
+		return Observation{}, fmt.Errorf("review: %s: %w", team.Name, err)
 	}
 
 	observed := make([]findings.Finding, 0, len(reply.Findings))
@@ -105,8 +112,8 @@ func (r *Reviewer) Run(ctx context.Context, team config.Team, tracker *findings.
 		})
 	}
 
-	return Result{
-		Actions:     tracker.Observe(now, observed),
+	return Observation{
+		Findings:    observed,
 		Unavailable: r.Tools.Unavailable(),
 	}, nil
 }

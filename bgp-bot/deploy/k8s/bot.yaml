@@ -1,0 +1,96 @@
+# The bot drives the schedule, owns the state, and does all the posting.
+#
+# It holds the Slack token and has internet egress — which is precisely why
+# it must not be the process reading customer-data connectors. It never
+# talks to Aperture and has no route to the tailnet.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bgp-bot
+  namespace: bgp-bot
+---
+# One JSON file per team: the suppression, escalation, and recovery state
+# the tracker needs between cycles. Losing it means the next cycle
+# re-reports everything already posted.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bgp-bot-state
+  namespace: bgp-bot
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bot
+  namespace: bgp-bot
+  labels:
+    app: bot
+spec:
+  # One replica: the bot is its state file's only writer, and two would
+  # double-post. Milestone 2 adds a Slack Socket Mode connection, which
+  # also permits exactly one.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: bot
+  template:
+    metadata:
+      labels:
+        app: bot
+    spec:
+      serviceAccountName: bgp-bot
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: bot
+          image: 160783701768.dkr.ecr.us-east-1.amazonaws.com/bgp-bot
+          args: ["-bot", "-config=/etc/bgp-bot/config.json", "-state-dir=/var/lib/bgp-bot"]
+          # Slack, PagerDuty and incident.io tokens, from setec.
+          envFrom:
+            - secretRef: {name: bgp-bot-env}
+          env:
+            - {name: AGENT_URL, value: "http://agent.bgp-bot.svc.cluster.local:4200"}
+            - name: AGENT_TOKEN
+              valueFrom: {secretKeyRef: {name: bgp-bot-tokens, key: agent-api}}
+          ports:
+            - {name: health, containerPort: 8080}
+          resources:
+            requests: {memory: "64Mi",  cpu: "25m"}
+            limits:   {memory: "256Mi", cpu: "500m"}
+          startupProbe:
+            httpGet: {path: /healthz, port: health}
+            failureThreshold: 30
+            periodSeconds: 2
+          livenessProbe:
+            httpGet: {path: /healthz, port: health}
+            periodSeconds: 20
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: state, mountPath: /var/lib/bgp-bot}
+            - {name: config, mountPath: /etc/bgp-bot, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: state
+          persistentVolumeClaim: {claimName: bgp-bot-state}
+        - name: config
+          configMap: {name: bgp-bot-config}
+        - name: tmp
+          emptyDir: {}

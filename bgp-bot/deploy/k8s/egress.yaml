@@ -1,0 +1,24 @@
+# The tailnet hosts bgp-bot reaches, as Tailscale operator egress Services.
+# Their traffic carries tag:bgp-bot, bgp-bot's tailnet identity. Copied from
+# corp/deploy/k8s/tada/egress.yaml.
+#
+# This is the load-bearing piece of the whole design. The agent pod is NOT a
+# tailnet node: it makes a plain HTTP call to a ClusterIP, and the operator's
+# proxy carries the traffic onto the tailnet under tag:bgp-bot.
+#
+# Embedding tsnet in the agent instead would need UDP to STUN/DERP and TCP
+# 443 to control, which is arbitrary internet egress by another name — and
+# Aperture only grants customer-data connectors to callers that have none.
+# Going through the operator is what makes the no-egress claim true rather
+# than merely asserted.
+apiVersion: v1
+kind: Service
+metadata:
+  name: aperture
+  namespace: bgp-bot
+  annotations:
+    tailscale.com/tailnet-fqdn: ai.corp.ts.net
+    tailscale.com/tags: "tag:bgp-bot"
+spec:
+  type: ExternalName
+  externalName: placeholder # overwritten by the Tailscale operator

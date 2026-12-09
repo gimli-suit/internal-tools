@@ -34,8 +34,7 @@ When a request arrives in the team's request channel, the bot:
 
 Every 30 minutes (`health_cron`), per team, the bot:
 
-- Queries the team's `log_sources` for errors and warnings via `logzui-mcp`.
-- Queries the team's `dashboards` via `grafana-mcp`.
+- Queries the team's `log_sources` and `dashboards` through Aperture's connectors.
 - Reports anomalies to the team's alerts channel, pinging the BGP.
 
 ### Why deduplication matters
@@ -80,7 +79,7 @@ incident.io creates a Slack channel per incident. The bot does **not** join them
 automatically — a bot idling in every incident channel org-wide is noise, and incident
 channels are a higher-trust space than a public request channel.
 
-To bring it in, the BGP runs `/invite @bgp-bot` in the incident channel. The bot notices and
+To bring it in, the BGP runs `/invite @bgpbot` in the incident channel. The bot notices and
 switches into incident support for that channel. When incident.io reports the incident
 resolved, it posts a closing summary and leaves.
 
@@ -92,9 +91,10 @@ channel gets a pointer, not the content.
 The bot is **recommend-only**. It reads logs, dashboards, code, and runbooks, and it writes
 Slack messages. It does not execute runbook steps.
 
-This is enforced architecturally, not by prompt instruction: the `agent` process that runs
-the model holds no credentials and has no shell, and every outbound action is validated by a
-separate `policy` process against the team's config and the runbook's capability tier.
+This is enforced architecturally, not by prompt instruction. The `agent` process that reads
+untrusted Slack text and runs the model holds no credentials, has no shell, and has no route
+to the internet; the only thing it can produce is a report. Acting on that report is the
+`bot` process's job, and it never sees the raw evidence.
 
 Knowledge base entries carry an `execution` field (`recommend_only` | `auto`). Today the bot
 reads it and treats everything as `recommend_only`. The field exists so that promoting a
@@ -103,23 +103,25 @@ rather than a rewrite.
 
 ## Architecture
 
+See [ARCHITECTURE.md](ARCHITECTURE.md) for diagrams and the reasoning behind
+the split. In short: Aperture grants customer-data connectors only to
+callers with no internet egress, so the process that reads evidence and the
+process that posts to Slack have to be different processes.
+
 Runs on corp EKS in namespace `bgp-bot`, modeled on the data team's
 [`tada`](https://github.com/tailscale/corp/blob/main/deploy/k8s/tada/README.md).
 
 | Pod | Holds | Reaches |
 |---|---|---|
-| `agent` | **No credentials, no shell.** tsnet node, `tag:bgp-bot` | Aperture (inference), `logzui-mcp`, `grafana-mcp` — all read-only |
-| `bot` | Slack tokens; findings and request state | Slack, `agent`, `policy` |
-| `policy` | Notion, PagerDuty, incident.io, GitHub credentials | Internet via `egress-proxy` only |
-| `egress-proxy` | Nothing | Host-allowlisted outbound |
+| `agent` | **No credentials, no shell, no internet egress** | Aperture only, via a ClusterIP to the operator's egress proxy carrying `tag:bgp-bot` |
+| `bot` | Slack/PagerDuty/incident.io tokens, tracker state, the schedule | Slack and the agent. No route to Aperture or the tailnet. |
 
-Inference goes through [Aperture](https://ai.corp.ts.net/), the internal AI gateway, so there
-is no Anthropic API key to manage and no egress to the public API.
+Inference and evidence both go through [Aperture](https://ai.corp.ts.net/), the internal AI
+gateway, so there is no Anthropic API key to manage and no egress to the public API.
 
-MCP tool calls go **directly** to `logzui-mcp` and `grafana-mcp` rather than through
-Aperture. A tagged tsnet peer gets its own rate-limit bucket, whereas an Aperture-forwarded
-request carrying no user identity falls into the shared anonymous bucket — which a recurring
-scheduled job should not compete in.
+The split is not optional. Aperture labels the grafana and logz connectors `hasCustomerData`
+and grants them only to callers with **no internet egress** — so the process that reads
+evidence and the process that posts to Slack cannot be the same process.
 
 ## Configuration
 
